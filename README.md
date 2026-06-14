@@ -16,10 +16,10 @@ Test probíhá ve třech fázích, aby nikdy nepoužíval neověřenou RAM:
 ### Fáze 0 — bootstrap bez zásobníku
 Vstup na `0000H` po resetu. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
 
-Otestuje blok `FF00–FFFF` (256 B) redukovanou sadou (checkerboard + March C−). Při chybě: sériový výpis + `HALT`. Při úspěchu: nastaví zásobník a přejde do fáze 1.
+Otestuje blok `FFC0–FFFF` (64 B) redukovanou sadou (checkerboard + March C−). Při chybě: sériový výpis + `HALT`. Při úspěchu: nastaví zásobník a přejde do fáze 1.
 
 ### Fáze 1 — horní RAM
-Otestuje `4000–FEFF` průchody P1–P3 (volitelně P4/P5). Chyby hlásí průběžně po sériové lince. Blok zásobníku `FF00–FFFF` se v této fázi nepřepisuje.
+Otestuje `4000–FFBF` průchody P1–P3 (volitelně P4/P5). Chyby hlásí průběžně po sériové lince. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje.
 
 ### Fáze 2 — dolní RAM
 Zkopíruje testovací kód do ověřené horní RAM (`8000H`), přeskočí tam a odpojí ROM (`MP1=1`). Otestuje `0000–3FFF` stejnými průchody. Kód i zásobník zůstávají v horní RAM, mimo testovaný rozsah.
@@ -95,13 +95,13 @@ Pro každé ze čtyř pozadí `P ∈ {00H, FFH, 55H, AAH}`:
 Formát je strojově parsovatelný:
 
 ```
-P1 Checkerboard 4000-FEFF
+P1 Checkerboard 4000-FFBF
 E 8F2C AA 8A
 E 8F2E AA 02
 errors=0002
-P2 Adresa 4000-FEFF
+P2 Adresa 4000-FFBF
 errors=0000
-P3 March-C 4000-FEFF
+P3 March-C 4000-FFBF
 errors=0000
 ...
 DONE errors_total=0002
