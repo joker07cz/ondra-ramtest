@@ -118,6 +118,15 @@ nmi:    xor  a
 ; ============================================================
 
 phase0:
+        ld   de,MSG_BANNER
+        ld   ix,phase0_p0hdr
+        jp   SENDSTR_SF
+phase0_p0hdr:
+        ld   de,MSG_P0
+        ld   ix,phase0_tests
+        jp   SENDSTR_SF
+
+phase0_tests:
         ; --- P1a: checkerboard 55H/AAH dle parity adresy ---
         ld   hl,STACK_BLOCK_START
         ld   b,STACK_BLOCK_SIZE
@@ -240,6 +249,10 @@ p0_m6:  ld   a,(hl)
         djnz p0_m6
 
         ; === Faze 0 OK: nastav zasobnik ===
+        ld   de,MSG_P0_OK
+        ld   ix,phase0_ok
+        jp   SENDSTR_SF
+phase0_ok:
         ld   sp,0000H       ; push → FFFF/FFFE, uvnitr overeneho bloku
         jp   phase1
 
@@ -1054,13 +1067,12 @@ p2_P1_TEST:
         ld   bc,0C000H
 .v1:    ld   a,l
         and  01H
-        ld   c,055H
+        ld   d,055H
         jr   z,.e2
-        ld   c,0AAH
+        ld   d,0AAH
 .e2:    ld   a,(hl)
-        cp   c
+        cp   d
         jr   z,.ok1
-        ld   d,c
         ld   e,a
         call p2_SEND_ERR_LINE
 .ok1:   inc  hl
@@ -1087,13 +1099,12 @@ p2_P1_TEST:
         ld   bc,0C000H
 .v2:    ld   a,l
         and  01H
-        ld   c,0AAH
+        ld   d,0AAH
         jr   z,.e4
-        ld   c,055H
+        ld   d,055H
 .e4:    ld   a,(hl)
-        cp   c
+        cp   d
         jr   z,.ok2
-        ld   d,c
         ld   e,a
         call p2_SEND_ERR_LINE
 .ok2:   inc  hl
@@ -1340,11 +1351,12 @@ p2_P5_TEST:
 
 .bg:    push bc
         push hl
-        ld   c,(hl)
+        ld   a,(hl)
+        ld   d,a                    ; D = vzor pozadi (TX_BYTE zachovava D)
 
         ld   hl,LOW_START           ; fill P
         ld   bc,0C000H
-.fill:  ld   (hl),c
+.fill:  ld   (hl),d
         inc  hl
         dec  bc
         ld   a,b
@@ -1354,14 +1366,13 @@ p2_P5_TEST:
         ld   hl,LOW_START           ; asc(rP, w!P)
         ld   bc,0C000H
 .fwd:   ld   a,(hl)
-        cp   c
+        cp   d                      ; porovnej s vzorem D
         jr   z,.fwdok
-        ld   d,c
-        ld   e,a
-        call p2_SEND_ERR_LINE
-.fwdok: ld   a,c
+        ld   e,a                    ; E = nactena; D = ocekavana (vzor)
+        call p2_SEND_ERR_LINE       ; zachovava DE → D zustava = vzor
+.fwdok: ld   a,d
         cpl
-        ld   (hl),a
+        ld   (hl),a                 ; zapis inverzi vzoru
         inc  hl
         dec  bc
         ld   a,b
@@ -1370,15 +1381,18 @@ p2_P5_TEST:
 
         ld   hl,LOW_END             ; desc(r!P, wP)
         ld   bc,0C000H
-.bwd:   ld   a,c
+.bwd:   ld   a,d
         cpl
-        ld   d,a
-        ld   a,(hl)
-        cp   d
+        ld   e,a                    ; E = ocekavana = CPL(vzor)
+        ld   a,(hl)                 ; A = nactena
+        cp   e
         jr   z,.bwdok
-        ld   e,a
+        push de                     ; zachovej D=vzor
+        ld   d,e                    ; D = ocekavana = CPL(vzor)
+        ld   e,a                    ; E = nactena
         call p2_SEND_ERR_LINE
-.bwdok: ld   (hl),c
+        pop  de                     ; obnov D=vzor
+.bwdok: ld   (hl),d                 ; zapis vzor
         dec  hl
         dec  bc
         ld   a,b
@@ -1569,6 +1583,9 @@ RELOC_END:
 ; Zpravy
 ; ============================================================
 
+MSG_BANNER: DB "Memory test v 1.0",13,10,0
+MSG_P0:     DB "P0 Stack FFC0-FFFF",13,10,0
+MSG_P0_OK:  DB "OK",13,10,0
 MSG_P0ERR:  DB "E0 STACKBLOCK ",0
 MSG_HALT:   DB "Halting.",13,10,0
 MSG_CRLF:   DB 13,10,0
