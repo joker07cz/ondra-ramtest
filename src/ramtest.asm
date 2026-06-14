@@ -407,10 +407,437 @@ SENDCRLF:
         ret
 
 ; ============================================================
-; Faze 1 — TODO (test HIGH_START..HIGH_END)
+; Faze 1 — test HIGH_START..HIGH_END (4000H-FEFFH), se zasobnikem
+;
+; Promenne v bloku zasobniku (FF00H+, bezpecne — zasobnik roste
+; od FFFF dolu a neprotece pres tyto adresy):
+;   ERR_TOTAL  FF00H  2 B: celkovy pocet chyb vsech pruchodu
+;   ERR_PASS   FF02H  2 B: chyby aktualniho pruchodu
+;   ERR_SHOWN  FF04H  1 B: pocet vypsanych radku (limit 16)
 ; ============================================================
 
+ERR_TOTAL EQU 0FF00H
+ERR_PASS  EQU 0FF02H
+ERR_SHOWN EQU 0FF04H
+
 phase1:
+        xor  a
+        ld   (ERR_TOTAL),a
+        ld   (ERR_TOTAL+1),a
+
+        ld   de,MSG_P1
+        call SENDSTR
+        call P1_TEST
+
+        ld   de,MSG_P2
+        call SENDSTR
+        call P2_TEST
+
+        ld   de,MSG_P3
+        call SENDSTR
+        call P3_TEST
+
+    IFDEF MARCH_B
+        ld   de,MSG_P4
+        call SENDSTR
+        call P4_TEST
+    ENDIF
+
+    IFDEF MOVINV
+        ld   de,MSG_P5
+        call SENDSTR
+        call P5_TEST
+    ENDIF
+
+        jp   phase2
+
+; ============================================================
+; Pomocne rutiny pruchodu
+; ============================================================
+
+PASS_INIT:
+        xor  a
+        ld   (ERR_PASS),a
+        ld   (ERR_PASS+1),a
+        ld   (ERR_SHOWN),a
+        ret
+
+PASS_DONE:
+        push de
+        push hl
+        ld   de,MSG_ERRORS
+        call SENDSTR
+        ld   hl,(ERR_PASS)
+        call SENDHEX16
+        call SENDCRLF
+        pop  hl
+        pop  de
+        ret
+
+; SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana
+; Inkrementuje ERR_TOTAL a ERR_PASS. Tiskne pokud ERR_SHOWN < 16.
+; Po navratu: HL=adresa chyby zachovana, DE zachovano.
+SEND_ERR_LINE:
+        push hl
+        push de
+
+        ld   hl,(ERR_TOTAL)
+        inc  hl
+        ld   (ERR_TOTAL),hl
+
+        ld   hl,(ERR_PASS)
+        inc  hl
+        ld   (ERR_PASS),hl
+
+        ld   a,(ERR_SHOWN)
+        cp   16
+        jr   nc,.skip
+
+        inc  a
+        ld   (ERR_SHOWN),a
+
+        pop  de
+        pop  hl
+        push de
+        push hl
+        ld   de,MSG_ERR
+        call SENDSTR
+        pop  hl
+        call SENDHEX16
+        ld   a,' '
+        call SENDBYTE
+        pop  de
+        ld   a,d
+        call SENDHEX8
+        ld   a,' '
+        call SENDBYTE
+        ld   a,e
+        call SENDHEX8
+        call SENDCRLF
+        ret
+
+.skip:  pop  de
+        pop  hl
+        ret
+
+; ============================================================
+; P1: Checkerboard — 55/AA dle parity adresy + invers
+; ============================================================
+
+P1_TEST:
+        call PASS_INIT
+
+        ld   hl,HIGH_START
+.w1:    ld   a,l
+        and  01H
+        ld   a,055H
+        jr   z,.e1
+        ld   a,0AAH
+.e1:    ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.w1
+
+        ld   hl,HIGH_START
+.v1:    ld   a,l
+        and  01H
+        ld   c,055H
+        jr   z,.e2
+        ld   c,0AAH
+.e2:    ld   a,(hl)
+        cp   c
+        jr   z,.ok1
+        ld   d,c
+        ld   e,a
+        call SEND_ERR_LINE
+.ok1:   inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.v1
+
+        ld   hl,HIGH_START
+.w2:    ld   a,l
+        and  01H
+        ld   a,0AAH
+        jr   z,.e3
+        ld   a,055H
+.e3:    ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.w2
+
+        ld   hl,HIGH_START
+.v2:    ld   a,l
+        and  01H
+        ld   c,0AAH
+        jr   z,.e4
+        ld   c,055H
+.e4:    ld   a,(hl)
+        cp   c
+        jr   z,.ok2
+        ld   d,c
+        ld   e,a
+        call SEND_ERR_LINE
+.ok2:   inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.v2
+
+        call PASS_DONE
+        ret
+
+; ============================================================
+; P2: Adresova jednoznacnost — val = H XOR L
+; Nejdrive cely zapis, pak cely verify (aby byl alias odhalitelny).
+; ============================================================
+
+P2_TEST:
+        call PASS_INIT
+
+        ld   hl,HIGH_START
+.write: ld   a,h
+        xor  l
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.write
+
+        ld   hl,HIGH_START
+.verify:
+        ld   a,h
+        xor  l
+        ld   d,a
+        ld   a,(hl)
+        cp   d
+        jr   z,.ok
+        ld   e,a
+        call SEND_ERR_LINE
+.ok:    inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.verify
+
+        call PASS_DONE
+        ret
+
+; ============================================================
+; P3: March C- (6 prvku, 0=00H, 1=FFH)
+; Vzestupne: pokracuj dokud H < FFH (HL < FF00H = za koncem)
+; Sestupne:  pokracuj dokud H >= HIGH_START>>8 (40H)
+; ============================================================
+
+P3_TEST:
+        call PASS_INIT
+
+        ; E1: asc(w0)
+        ld   hl,HIGH_START
+.m1:    ld   (hl),000H
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.m1
+
+        ; E2: asc(r0,w1)
+        ld   hl,HIGH_START
+.m2:    ld   a,(hl)
+        or   a
+        jr   z,.m2ok
+        ld   d,000H
+        ld   e,a
+        call SEND_ERR_LINE
+.m2ok:  ld   (hl),0FFH
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.m2
+
+        ; E3: asc(r1,w0)
+        ld   hl,HIGH_START
+.m3:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.m3ok
+        ld   d,0FFH
+        ld   e,a
+        call SEND_ERR_LINE
+.m3ok:  ld   (hl),000H
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.m3
+
+        ; E4: desc(r0,w1)
+        ld   hl,HIGH_END
+.m4:    ld   a,(hl)
+        or   a
+        jr   z,.m4ok
+        ld   d,000H
+        ld   e,a
+        call SEND_ERR_LINE
+.m4ok:  ld   (hl),0FFH
+        dec  hl
+        ld   a,h
+        cp   HIGH_START>>8
+        jr   nc,.m4
+
+        ; E5: desc(r1,w0)
+        ld   hl,HIGH_END
+.m5:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.m5ok
+        ld   d,0FFH
+        ld   e,a
+        call SEND_ERR_LINE
+.m5ok:  ld   (hl),000H
+        dec  hl
+        ld   a,h
+        cp   HIGH_START>>8
+        jr   nc,.m5
+
+        ; E6: asc(r0)
+        ld   hl,HIGH_START
+.m6:    ld   a,(hl)
+        or   a
+        jr   z,.m6ok
+        ld   d,000H
+        ld   e,a
+        call SEND_ERR_LINE
+.m6ok:  inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.m6
+
+        call PASS_DONE
+        ret
+
+    IFDEF MARCH_B
+; ============================================================
+; P4: March B (volitelne -DMARCH_B)
+; ============================================================
+
+P4_TEST:
+        call PASS_INIT
+
+        ld   hl,HIGH_START          ; E1: asc(w0)
+.m1:    ld   (hl),000H
+        inc  hl \ ld a,h \ cp 0FFH \ jr c,.m1
+
+        ld   hl,HIGH_START          ; E2: asc(r0,w1,r1,w0,r0,w1)
+.m2:    ld   a,(hl)
+        or   a
+        jr   z,.r0a
+        ld   d,000H
+        ld   e,a
+        call SEND_ERR_LINE
+.r0a:   ld   (hl),0FFH
+        ld   a,(hl)
+        cp   0FFH
+        jr   z,.r1a
+        ld   d,0FFH
+        ld   e,a
+        call SEND_ERR_LINE
+.r1a:   ld   (hl),000H
+        ld   a,(hl)
+        or   a
+        jr   z,.r0b
+        ld   d,000H
+        ld   e,a
+        call SEND_ERR_LINE
+.r0b:   ld   (hl),0FFH
+        inc  hl \ ld a,h \ cp 0FFH \ jr c,.m2
+
+        ld   hl,HIGH_START          ; E3: asc(r1,w0,w1)
+.m3:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.r1b
+        ld   d,0FFH
+        ld   e,a
+        call SEND_ERR_LINE
+.r1b:   ld   (hl),000H \ ld (hl),0FFH
+        inc  hl \ ld a,h \ cp 0FFH \ jr c,.m3
+
+        ld   hl,HIGH_END            ; E4: desc(r1,w0,w1,w0)
+.m4:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.r1c
+        ld   d,0FFH
+        ld   e,a
+        call SEND_ERR_LINE
+.r1c:   ld   (hl),000H \ ld (hl),0FFH \ ld (hl),000H
+        dec  hl \ ld a,h \ cp HIGH_START>>8 \ jr nc,.m4
+
+        ld   hl,HIGH_END            ; E5: desc(r0,w1,w0)
+.m5:    ld   a,(hl)
+        or   a
+        jr   z,.r0c
+        ld   d,000H
+        ld   e,a
+        call SEND_ERR_LINE
+.r0c:   ld   (hl),0FFH \ ld (hl),000H
+        dec  hl \ ld a,h \ cp HIGH_START>>8 \ jr nc,.m5
+
+        call PASS_DONE
+        ret
+    ENDIF
+
+    IFDEF MOVINV
+; ============================================================
+; P5: Moving inversions (volitelne -DMOVINV)
+; Pro kazde P in {00H,FFH,55H,AAH}: fill(P); asc(rP,w!P); desc(r!P,wP)
+; C = aktualni pozadi P (SEND_ERR_LINE zachovava BC)
+; ============================================================
+
+P5_TEST:
+        call PASS_INIT
+
+        ld   b,4
+        ld   hl,P5_BKGND
+
+.bg:    push bc
+        push hl
+        ld   c,(hl)
+
+        ld   hl,HIGH_START          ; fill P
+.fill:  ld   (hl),c
+        inc  hl \ ld a,h \ cp 0FFH \ jr c,.fill
+
+        ld   hl,HIGH_START          ; asc(rP, w!P)
+.fwd:   ld   a,(hl)
+        cp   c
+        jr   z,.fwdok
+        ld   d,c
+        ld   e,a
+        call SEND_ERR_LINE
+.fwdok: ld   a,c \ cpl \ ld (hl),a
+        inc  hl \ ld a,h \ cp 0FFH \ jr c,.fwd
+
+        ld   hl,HIGH_END            ; desc(r!P, wP)
+.bwd:   ld   a,c \ cpl \ ld d,a    ; D = !P = expected
+        ld   a,(hl)
+        cp   d
+        jr   z,.bwdok
+        ld   e,a
+        call SEND_ERR_LINE
+.bwdok: ld   (hl),c
+        dec  hl \ ld a,h \ cp HIGH_START>>8 \ jr nc,.bwd
+
+        pop  hl \ inc hl
+        pop  bc
+        djnz .bg
+
+        call PASS_DONE
+        ret
+
+P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
+    ENDIF
+
+; ============================================================
+; Faze 2 — TODO (relokace + test LOW_START..LOW_END)
+; ============================================================
+
+phase2:
         halt
 
 ; ============================================================
@@ -419,3 +846,14 @@ phase1:
 
 MSG_P0ERR:  DB "E0 STACKBLOCK ",0
 MSG_CRLF:   DB 13,10,0
+MSG_ERR:    DB "E ",0
+MSG_ERRORS: DB "errors=",0
+MSG_P1:     DB "P1 Checkerboard 4000-FEFF",13,10,0
+MSG_P2:     DB "P2 Adresa 4000-FEFF",13,10,0
+MSG_P3:     DB "P3 March-C 4000-FEFF",13,10,0
+    IFDEF MARCH_B
+MSG_P4:     DB "P4 March-B 4000-FEFF",13,10,0
+    ENDIF
+    IFDEF MOVINV
+MSG_P5:     DB "P5 MovInv 4000-FEFF",13,10,0
+    ENDIF
