@@ -19,21 +19,22 @@ PORT10_IDLE EQU 0CH     ; 0000_1100
 ; Parametry
 ; ============================================================
 
-STACK_BLOCK_START EQU 0FF00H
-STACK_BLOCK_SIZE  EQU 256
+STACK_BLOCK_START EQU 0FFC0H
+STACK_BLOCK_SIZE  EQU 64
 STACK_BLOCK_END   EQU STACK_BLOCK_START + STACK_BLOCK_SIZE - 1
 
 RELOC_DST  EQU 08000H
 HIGH_START EQU 04000H
-HIGH_END   EQU 0FEFFH
+HIGH_END   EQU 0FFBFH   ; horni hranice faze 1 (FFC0-FFFF = zasobnikovy blok, mimo testovany rozsah)
 LOW_START  EQU 00000H
 LOW_END    EQU 03FFFH
 
 ; ============================================================
 ; Casovaci konstanty (2 MHz, VEN=0, 9600 Bd 8N2)
-; Perioda = 208 T. DELAYA n: 16*n+2 T.
-; Nb=9 → 146 T + rezije ~62 T = ~207 T (-0.5 %). Kalibrovat v JOndre.
-; Nstop: >= 416 T (2 bity). 16*26+2 = 418 T.
+; Perioda bitu = 1/9600 s = 104 us = 208 T pri 2 MHz.
+; DELAYA n: smycka "ld a,n / dec a / jr nz" = 16n+2 T.
+; Nb=9 → 16*9+2 = 146 T; rezije smycky TX ~62 T → celkem ~208 T.
+; Nstop >= 2 bity stop = 416 T; 16*26+2 = 418 T (2 stop bity + klid).
 ; ============================================================
 
 Nb    EQU 9
@@ -49,29 +50,33 @@ Nstop EQU 26
         jr   nz,.dla
     ENDM
 
-; TX_BYTE: posle bajt v A (LSB prvni, 8N2, mark=bit2=1).
+; TX_BYTE: posle bajt v A seriove (LSB prvni, 8N2, mark=bit2 PORT10=1).
 ; Nici: A, C, L. Zachovava: B, D, E, H, IX, IY. Nesaha do RAM.
+;
+; Postup: ulozi bajt do L, pak 2x RLC posune bit0 (LSB) na bit2 (TX pin).
+; Smycka 8x: DELAYA Nb (casovani), vymaskuje bit2 z L, odeslani, RRC L (dalsi bit).
+; Po smycce 2x RRC kompenzuje casovani posledniho bitu (nahrazuje chybejici DELAYA).
     MACRO TX_BYTE
         ld   l,a
-        ld   c,08H
+        ld   c,08H                  ; pocitadlo 8 datovych bitu
         ld   a,PORT10_IDLE & ~04H   ; start bit: bit2=0 (space)
         out  (PORT10),a
         rlc  l
-        rlc  l                      ; LSB dat na pozici bit2
+        rlc  l                      ; bit0 (LSB) → bit2 (poloha TX pinu)
         nop
-        nop                         ; vyrovnani startu se smyckou
+        nop                         ; vyrovnani casovani start bitu se smyckou
 .txb:
         DELAYA Nb
         ld   a,l
-        and  04H
-        or   PORT10_IDLE & ~04H
+        and  04H                    ; izoluj bit2 = aktualni datovy bit
+        or   PORT10_IDLE & ~04H     ; ostatni bity z klidoveho stavu
         out  (PORT10),a
-        rrc  l
+        rrc  l                      ; posun na dalsi bit
         dec  c
         jr   nz,.txb
         DELAYA Nb                   ; dobehnuti posledniho datoveho bitu
         rrc  l
-        rrc  l
+        rrc  l                      ; 2x RRC = jemna kompenzace casovani stop bitu
         ld   a,PORT10_IDLE          ; stop + klid: bit2=1 (mark)
         out  (PORT10),a
         DELAYA Nstop
@@ -91,20 +96,20 @@ reset:
         out  (PORT10),a
 
 ; ============================================================
-; Faze 0 — test STACK_BLOCK (FF00-FFFF), ciste v registrech
+; Faze 0 — test STACK_BLOCK (FFC0H-FFFFH), ciste v registrech
 ;
-; Pozn.: blok zasobniku projde pouze touto redukovanouu sadou
-; (P1 checkerboard + kratky March C-). Plny retest pameti,
-; na ktere "stojime", neni mozny.
+; Cely kod bezi pouze v registrech — zadny PUSH, POP, CALL ani RET.
+; Pouziva se redukova sada (checkerboard + March C-); plny retest
+; pameti, na ktere "stojime", neni mozny.
 ;
 ; Chyba: "E0 STACKBLOCK AAAA EE GG\r\n" + HALT
-; OK:    nastavi SP=0000H (prvni push → FF/FFFE uvnitr bloku)
+; OK:    nastavi SP=0000H (prvni push → FFFF/FFFE, uvnitr bloku)
 ; ============================================================
 
 phase0:
         ; --- P1a: checkerboard 55H/AAH dle parity adresy ---
         ld   hl,STACK_BLOCK_START
-        ld   b,0            ; 0 → 256 iteraci s DJNZ
+        ld   b,STACK_BLOCK_SIZE
 p0_cb1_w:
         ld   a,l
         and  01H
@@ -117,7 +122,7 @@ p0_cb1_we:
         djnz p0_cb1_w
 
         ld   hl,STACK_BLOCK_START
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_cb1_v:
         ld   a,l
         and  01H
@@ -133,7 +138,7 @@ p0_cb1_ve:
 
         ; --- P1b: checkerboard AAH/55H (invers) ---
         ld   hl,STACK_BLOCK_START
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_cb2_w:
         ld   a,l
         and  01H
@@ -146,7 +151,7 @@ p0_cb2_we:
         djnz p0_cb2_w
 
         ld   hl,STACK_BLOCK_START
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_cb2_v:
         ld   a,l
         and  01H
@@ -160,21 +165,21 @@ p0_cb2_ve:
         inc  hl
         djnz p0_cb2_v
 
-        ; --- Kратky March C- (6 prvku, vzorce: 0=00H, 1=FFH) ---
+        ; --- Kratky March C- (6 prvku, vzorce: 0=00H, 1=FFH) ---
 
         ; E1: (w0) vzestupne
         ld   hl,STACK_BLOCK_START
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_m1:  ld   (hl),000H
         inc  hl
         djnz p0_m1
 
         ; E2: (r0,w1) vzestupne
         ld   hl,STACK_BLOCK_START
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_m2:  ld   a,(hl)
-        or   a              ; cp 00H, nechova A
-        ld   c,000H
+        or   a              ; or a ≡ cp 00H (1 bajt misto 2, vysledek stejny)
+        ld   c,000H         ; C = ocekavana hodnota pro p0_fail
         jp   nz,p0_fail
         ld   (hl),0FFH
         inc  hl
@@ -182,7 +187,7 @@ p0_m2:  ld   a,(hl)
 
         ; E3: (r1,w0) vzestupne
         ld   hl,STACK_BLOCK_START
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_m3:  ld   a,(hl)
         cp   0FFH
         ld   c,0FFH
@@ -193,7 +198,7 @@ p0_m3:  ld   a,(hl)
 
         ; E4: (r0,w1) sestupne
         ld   hl,STACK_BLOCK_END
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_m4:  ld   a,(hl)
         or   a
         ld   c,000H
@@ -204,7 +209,7 @@ p0_m4:  ld   a,(hl)
 
         ; E5: (r1,w0) sestupne
         ld   hl,STACK_BLOCK_END
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_m5:  ld   a,(hl)
         cp   0FFH
         ld   c,0FFH
@@ -215,7 +220,7 @@ p0_m5:  ld   a,(hl)
 
         ; E6: (r0) vzestupne
         ld   hl,STACK_BLOCK_START
-        ld   b,0
+        ld   b,STACK_BLOCK_SIZE
 p0_m6:  ld   a,(hl)
         or   a
         ld   c,000H
@@ -232,16 +237,19 @@ p0_m6:  ld   a,(hl)
 ;
 ; Vstup: HL=adresa chyby, C=ocekavana hodnota, A=ziskana hodnota
 ;
-; Alternativni registrova sada chrání data pres vsechna TX volani
-; (TX_BYTE nici pouze hlavni A, C, L — alternativni sada je nedotcena).
+; Problem: TX_BYTE nici A, C, L — ale prave tyto registry drzime
+; data (adresu, expected, got). Reseni: EXX pred kazdym TX volanim
+; presune HL/BC do alternativni sady (HL', BC'), kde TX_BYTE nesaha.
+; Po TX znovu EXX → zpatky do hlavni sady pro dalsi cteni.
 ;
-; Rutiny SENDSTR_SF a SENDHEX8_SF navracejí pres IX.
-; SENDBYTE_SF navraci pres IY.
+; "Volaci konvence" bezzasobnikovych rutin:
+;   SENDSTR_SF, SENDHEX8_SF: navrat pres JP(IX)  → IX = adresa pokracovani
+;   SENDBYTE_SF:              navrat pres JP(IY)  → IY = adresa pokracovani
 ; ============================================================
 
 p0_fail:
-        ld   b,a            ; B = got
-        exx                 ; HL'=addr, B'=got, C'=exp; hlavni sada volna
+        ld   b,a            ; uloz got do B, pak EXX: HL'=addr, B'=got, C'=exp
+        exx                 ; alternativni sada drzi data; hlavni sada volna pro TX
 
         ld   de,MSG_P0ERR
         ld   ix,p0f_ahi
@@ -294,16 +302,20 @@ p0f_halt:
         halt
 
 ; ============================================================
-; Seriove rutiny — BEZZASOBNIKOVE (faze 0 + faze 1+)
+; Seriove rutiny — BEZZASOBNIKOVE (faze 0)
+;
+; Pouzivaji "continuation-passing" styl: volajici ulozi adresu
+; pokracovani do IX/IY a skoci (JP), rutina po dokonceni skoci
+; zpet (JP(IX) nebo JP(IY)). Zadny PUSH/POP/RET.
 ; ============================================================
 
-; SENDBYTE_SF: posle bajt v A. Navrat pres IY.
+; SENDBYTE_SF: posle bajt v A. Navrat pres IY (JP (IY)).
 SENDBYTE_SF:
         TX_BYTE
         jp   (iy)
 
-; SENDSTR_SF: posle retezec ukonceny 00H na (DE). Navrat pres IX.
-; DE = za nulovym terminatorem po dokonceni.
+; SENDSTR_SF: posle retezec ukonceny 00H na adrese v DE. Navrat pres IX.
+; Vnitrne pouziva IY jako "navrat ze SENDBYTE_SF zpet do smycky".
 SENDSTR_SF:
         ld   iy,.back
 .next:  ld   a,(de)
@@ -315,6 +327,7 @@ SENDSTR_SF:
 .done:  jp   (ix)
 
 ; SENDHEX8_SF: posle bajt v A jako 2 ASCII hex znaky. Navrat pres IX.
+; Posledni znak odesila inline TX_BYTE (misto volani), cimz setri IY.
 ; Nici: A, C, L, B. Zachovava: D, E, H, IX.
 SENDHEX8_SF:
         ld   b,a            ; uloz bajt; TX zachovava B
@@ -340,6 +353,7 @@ SENDHEX8_SF:
 
 ; ============================================================
 ; Seriove rutiny — ZASOBNIKOVE (faze 1+)
+; Standardni CALL/RET konvence. SP uz je nastaven a blok overen.
 ; ============================================================
 
 SENDBYTE:
@@ -407,18 +421,24 @@ SENDCRLF:
         ret
 
 ; ============================================================
-; Faze 1 — test HIGH_START..HIGH_END (4000H-FEFFH), se zasobnikem
+; Faze 1 — test 4000H-FFBFH (HIGH_START..HIGH_END), se zasobnikem
 ;
-; Promenne v bloku zasobniku (FF00H+, bezpecne — zasobnik roste
-; od FFFF dolu a neprotece pres tyto adresy):
-;   ERR_TOTAL  FF00H  2 B: celkovy pocet chyb vsech pruchodu
-;   ERR_PASS   FF02H  2 B: chyby aktualniho pruchodu
-;   ERR_SHOWN  FF04H  1 B: pocet vypsanych radku (limit 16)
+; Vzestupne smycky testují az do FFBFH (ne jen FEFFH): po obvyklem
+; "cp H,FFH; jr c" nasleduje "cp L,C0H; jr c" — to propusti adresy
+; FF00H-FFBFH (H=FFH, L<C0H) a zastavi az na FFC0H (zasobnikovy blok).
+;
+; Promenne na dne zasobnikoveho bloku (FFC0H-FFC4H, mimo testovany rozsah):
+;   ERR_TOTAL  FFC0H  2 B: celkovy pocet chyb vsech pruchodu (faze 1+2)
+;   ERR_PASS   FFC2H  2 B: chyby aktualniho pruchodu
+;   ERR_SHOWN  FFC4H  1 B: pocet vypsanych chybovych radku (max 16/pruchod)
+;
+; Zasobnik roste od FFFFH dolu; max hloubka 26 B → nejnizsi SP = FFE6H,
+; coz je stale nad FFC5H (zasobnik nikdy neprepise ERR promenne).
 ; ============================================================
 
-ERR_TOTAL EQU 0FF00H
-ERR_PASS  EQU 0FF02H
-ERR_SHOWN EQU 0FF04H
+ERR_TOTAL EQU STACK_BLOCK_START       ; FFC0H — 2 B, celkovy pocet chyb
+ERR_PASS  EQU STACK_BLOCK_START + 2   ; FFC2H — 2 B, chyby aktualniho pruchodu
+ERR_SHOWN EQU STACK_BLOCK_START + 4   ; FFC4H — 1 B, pocet vypsanych radku (max 16)
 
 phase1:
         xor  a
@@ -474,9 +494,15 @@ PASS_DONE:
         pop  de
         ret
 
-; SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana
-; Inkrementuje ERR_TOTAL a ERR_PASS. Tiskne pokud ERR_SHOWN < 16.
-; Po navratu: HL=adresa chyby zachovana, DE zachovano.
+; SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
+; Inkrementuje ERR_TOTAL a ERR_PASS. Tiskne radek pokud ERR_SHOWN < 16.
+; Po navratu: HL a DE zachovany.
+;
+; Proc double push/pop: na vstupu push hl/push de ulozime originaly.
+; Pak pouzivame HL pro cteni ERR promennych (HL se ztrati). Kdyz ma
+; tisknout, pop de/pop hl obnovi originaly, pak push de/push hl je
+; ulozi znovu (pro zachovani pri navratu) a HL/DE jsou zase platne
+; pro SENDHEX16 a tisk.
 SEND_ERR_LINE:
         push hl
         push de
@@ -496,9 +522,9 @@ SEND_ERR_LINE:
         inc  a
         ld   (ERR_SHOWN),a
 
-        pop  de
+        pop  de                     ; obnov originalni DE a HL (ztracene pri cteni ERR)
         pop  hl
-        push de
+        push de                     ; znovu uloz pro zachovani pri navratu
         push hl
         ld   de,MSG_ERR
         call SENDSTR
@@ -538,6 +564,9 @@ P1_TEST:
         ld   a,h
         cp   0FFH
         jr   c,.w1
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.w1
 
         ld   hl,HIGH_START
 .v1:    ld   a,l
@@ -555,6 +584,9 @@ P1_TEST:
         ld   a,h
         cp   0FFH
         jr   c,.v1
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.v1
 
         ld   hl,HIGH_START
 .w2:    ld   a,l
@@ -566,6 +598,9 @@ P1_TEST:
         inc  hl
         ld   a,h
         cp   0FFH
+        jr   c,.w2
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
         jr   c,.w2
 
         ld   hl,HIGH_START
@@ -584,13 +619,19 @@ P1_TEST:
         ld   a,h
         cp   0FFH
         jr   c,.v2
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.v2
 
         call PASS_DONE
         ret
 
 ; ============================================================
 ; P2: Adresova jednoznacnost — val = H XOR L
-; Nejdrive cely zapis, pak cely verify (aby byl alias odhalitelny).
+; Kazde dve adresy lisici se v jedinem bitu maji zarucene ruznou
+; hodnotu (XOR z nich je nenulovy). Alias (dve adresy → jedna bunka)
+; se proto projeви jako chyba pri verify.
+; Nejdrive cely zapis, pak cely verify — bez toho by alias nevysel.
 ; ============================================================
 
 P2_TEST:
@@ -603,6 +644,9 @@ P2_TEST:
         inc  hl
         ld   a,h
         cp   0FFH
+        jr   c,.write
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
         jr   c,.write
 
         ld   hl,HIGH_START
@@ -619,14 +663,20 @@ P2_TEST:
         ld   a,h
         cp   0FFH
         jr   c,.verify
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.verify
 
         call PASS_DONE
         ret
 
 ; ============================================================
 ; P3: March C- (6 prvku, 0=00H, 1=FFH)
-; Vzestupne: pokracuj dokud H < FFH (HL < FF00H = za koncem)
-; Sestupne:  pokracuj dokud H >= HIGH_START>>8 (40H)
+; Rozsah: HIGH_START (4000H) az HIGH_END (FFBFH).
+; Terminace vzestupnych smycek: cp H,FFH; jr c propusti 40xx-FExx;
+; nasledne cp L,C0H; jr c propusti FF00H-FFBFh; FFC0H zastavi.
+; Terminace sestupnych smycek: po DEC HL je H >= HIGH_START>>8 (40H)
+; pokud jsme stale v rozsahu → jr nc pokracuje; H = 3FH = konec.
 ; ============================================================
 
 P3_TEST:
@@ -638,6 +688,9 @@ P3_TEST:
         inc  hl
         ld   a,h
         cp   0FFH
+        jr   c,.m1
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
         jr   c,.m1
 
         ; E2: asc(r0,w1)
@@ -653,6 +706,9 @@ P3_TEST:
         ld   a,h
         cp   0FFH
         jr   c,.m2
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.m2
 
         ; E3: asc(r1,w0)
         ld   hl,HIGH_START
@@ -666,6 +722,9 @@ P3_TEST:
         inc  hl
         ld   a,h
         cp   0FFH
+        jr   c,.m3
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
         jr   c,.m3
 
         ; E4: desc(r0,w1)
@@ -708,6 +767,9 @@ P3_TEST:
         ld   a,h
         cp   0FFH
         jr   c,.m6
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.m6
 
         call PASS_DONE
         ret
@@ -722,7 +784,13 @@ P4_TEST:
 
         ld   hl,HIGH_START          ; E1: asc(w0)
 .m1:    ld   (hl),000H
-        inc  hl \ ld a,h \ cp 0FFH \ jr c,.m1
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.m1
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.m1
 
         ld   hl,HIGH_START          ; E2: asc(r0,w1,r1,w0,r0,w1)
 .m2:    ld   a,(hl)
@@ -746,7 +814,13 @@ P4_TEST:
         ld   e,a
         call SEND_ERR_LINE
 .r0b:   ld   (hl),0FFH
-        inc  hl \ ld a,h \ cp 0FFH \ jr c,.m2
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.m2
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.m2
 
         ld   hl,HIGH_START          ; E3: asc(r1,w0,w1)
 .m3:    ld   a,(hl)
@@ -755,8 +829,15 @@ P4_TEST:
         ld   d,0FFH
         ld   e,a
         call SEND_ERR_LINE
-.r1b:   ld   (hl),000H \ ld (hl),0FFH
-        inc  hl \ ld a,h \ cp 0FFH \ jr c,.m3
+.r1b:   ld   (hl),000H
+        ld   (hl),0FFH
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.m3
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.m3
 
         ld   hl,HIGH_END            ; E4: desc(r1,w0,w1,w0)
 .m4:    ld   a,(hl)
@@ -765,8 +846,13 @@ P4_TEST:
         ld   d,0FFH
         ld   e,a
         call SEND_ERR_LINE
-.r1c:   ld   (hl),000H \ ld (hl),0FFH \ ld (hl),000H
-        dec  hl \ ld a,h \ cp HIGH_START>>8 \ jr nc,.m4
+.r1c:   ld   (hl),000H
+        ld   (hl),0FFH
+        ld   (hl),000H
+        dec  hl
+        ld   a,h
+        cp   HIGH_START>>8
+        jr   nc,.m4
 
         ld   hl,HIGH_END            ; E5: desc(r0,w1,w0)
 .m5:    ld   a,(hl)
@@ -775,8 +861,12 @@ P4_TEST:
         ld   d,000H
         ld   e,a
         call SEND_ERR_LINE
-.r0c:   ld   (hl),0FFH \ ld (hl),000H
-        dec  hl \ ld a,h \ cp HIGH_START>>8 \ jr nc,.m5
+.r0c:   ld   (hl),0FFH
+        ld   (hl),000H
+        dec  hl
+        ld   a,h
+        cp   HIGH_START>>8
+        jr   nc,.m5
 
         call PASS_DONE
         ret
@@ -801,7 +891,13 @@ P5_TEST:
 
         ld   hl,HIGH_START          ; fill P
 .fill:  ld   (hl),c
-        inc  hl \ ld a,h \ cp 0FFH \ jr c,.fill
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.fill
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.fill
 
         ld   hl,HIGH_START          ; asc(rP, w!P)
 .fwd:   ld   a,(hl)
@@ -810,20 +906,34 @@ P5_TEST:
         ld   d,c
         ld   e,a
         call SEND_ERR_LINE
-.fwdok: ld   a,c \ cpl \ ld (hl),a
-        inc  hl \ ld a,h \ cp 0FFH \ jr c,.fwd
+.fwdok: ld   a,c
+        cpl
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.fwd
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.fwd
 
         ld   hl,HIGH_END            ; desc(r!P, wP)
-.bwd:   ld   a,c \ cpl \ ld d,a    ; D = !P = expected
+.bwd:   ld   a,c
+        cpl
+        ld   d,a                    ; D = !P = expected
         ld   a,(hl)
         cp   d
         jr   z,.bwdok
         ld   e,a
         call SEND_ERR_LINE
 .bwdok: ld   (hl),c
-        dec  hl \ ld a,h \ cp HIGH_START>>8 \ jr nc,.bwd
+        dec  hl
+        ld   a,h
+        cp   HIGH_START>>8
+        jr   nc,.bwd
 
-        pop  hl \ inc hl
+        pop  hl
+        inc  hl
         pop  bc
         djnz .bg
 
@@ -836,25 +946,39 @@ P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
 ; ============================================================
 ; Faze 2 — relokace do horni RAM, test dolni RAM (0000H-3FFFH)
 ;
-; Relokacni blok je self-contained (vlastni TX rutiny + retezce).
-; Po JP RELOC_DST se spusti z 8000H; OUT (3),02H odpoji ROM.
-; Zasobnik (FF00-FFFF) a kod (8000H+) jsou v overene horni RAM.
-; LOW_COUNT = LOW_END - LOW_START + 1 = 4000H = 16384 iteraci.
+; Problem: dolni RAM (0000H-3FFFH) nelze testovat, kdyz z ni bezime
+; (ROM je na 0000H-3FFFH pri MP1=0). Postup:
+;   1. LDIR zkopiruje relokacni blok (RELOC_SRC) do 8000H (RELOC_DST)
+;      v jiz overene horni RAM.
+;   2. JP RELOC_DST — skocime do kopie kodu.
+;   3. p2_start hned provede OUT (PORT3),CTRL_RAM: MP1=1, ROM zmizi,
+;      dolni RAM se objevi. Od tohoto okamziku bezime jen z RAM.
+;
+; DISP/ENT je SjASMPlus direktiva: DISP RELOC_DST rici assembleru,
+; ze vsechny adresy v bloku se maji pocitat jako by kod byl na 8000H
+; (tj. JP, LD HL,lbl atd. pouziji relokovanou adresu), ale fyzicky
+; se kod zapise od RELOC_SRC. ENT ukonci DISP blok.
+;
+; Relokacni blok je self-contained: vlastni verze vsech TX rutin
+; a retezcu (predpona p2_) — po odpojeni ROM nelze sahat do 0-3FFFH.
+; Zasobnik (FFC0H-FFFFH) a kod (8000H+) jsou v overene horni RAM.
+; Smycky faze 2 pouzivaji 16-bit citac BC=4000H misto H-porovnani
+; (dolni RAM zacina na 0000H, kde H-trick nefunguje).
 ; ============================================================
 
 phase2:
-        ld   hl,RELOC_SRC
-        ld   de,RELOC_DST
+        ld   hl,RELOC_SRC           ; zdroj: relokacni blok v ROM
+        ld   de,RELOC_DST           ; cil: 8000H v overene horni RAM
         ld   bc,RELOC_END - RELOC_SRC
-        ldir
-        jp   RELOC_DST
+        ldir                        ; zkopiruj blok
+        jp   RELOC_DST              ; skoc do kopie; od ted bezime z 8000H
 
 RELOC_SRC:
         DISP RELOC_DST
 
 p2_start:
         ld   a,CTRL_RAM
-        out  (PORT3),a
+        out  (PORT3),a              ; MP1=1: ROM odpojena, dolni RAM aktivni
 
         ld   de,p2_MSG_P1
         call p2_SENDSTR
@@ -1405,12 +1529,12 @@ MSG_P0ERR:  DB "E0 STACKBLOCK ",0
 MSG_CRLF:   DB 13,10,0
 MSG_ERR:    DB "E ",0
 MSG_ERRORS: DB "errors=",0
-MSG_P1:     DB "P1 Checkerboard 4000-FEFF",13,10,0
-MSG_P2:     DB "P2 Adresa 4000-FEFF",13,10,0
-MSG_P3:     DB "P3 March-C 4000-FEFF",13,10,0
+MSG_P1:     DB "P1 Checkerboard 4000-FFBF",13,10,0
+MSG_P2:     DB "P2 Adresa 4000-FFBF",13,10,0
+MSG_P3:     DB "P3 March-C 4000-FFBF",13,10,0
     IFDEF MARCH_B
-MSG_P4:     DB "P4 March-B 4000-FEFF",13,10,0
+MSG_P4:     DB "P4 March-B 4000-FFBF",13,10,0
     ENDIF
     IFDEF MOVINV
-MSG_P5:     DB "P5 MovInv 4000-FEFF",13,10,0
+MSG_P5:     DB "P5 MovInv 4000-FFBF",13,10,0
     ENDIF

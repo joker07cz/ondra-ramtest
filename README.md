@@ -132,10 +132,10 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 
 | Konstanta | Default | Popis |
 |-----------|---------|-------|
-| `STACK_BLOCK_START` | `FF00H` | Začátek ověřovacího bloku (zásobník fáze 0) |
-| `STACK_BLOCK_SIZE` | 256 | Velikost bloku v bajtech |
+| `STACK_BLOCK_START` | `FFC0H` | Začátek ověřovacího bloku; ERR proměnné jsou na FFC0H-FFC4H (dno bloku) |
+| `STACK_BLOCK_SIZE` | 64 | Velikost bloku v bajtech (min. 33 B: 26 zásobník + 5 ERR vars + 2 rezerva) |
 | `RELOC_DST` | `8000H` | Cíl relokace kódu fáze 2 |
-| `HIGH_START` / `HIGH_END` | `4000H` / `FEFFH` | Rozsah fáze 1 |
+| `HIGH_START` / `HIGH_END` | `4000H` / `FFBFH` | Rozsah fáze 1 (FFC0H-FFFFH je zásobníkový blok, mimo test) |
 | `LOW_START` / `LOW_END` | `0000H` / `3FFFH` | Rozsah fáze 2 |
 
 ## Kalibrace sériové linky
