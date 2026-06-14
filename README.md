@@ -105,6 +105,9 @@ Pro každé ze čtyř pozadí `P ∈ {00H, FFH, 55H, AAH}`:
 Formát je strojově parsovatelný:
 
 ```
+Memory test v 1.0
+P0 Stack FFC0-FFFF
+OK
 P1 Checkerboard 4000-FFBF
 E 8F2C AA 8A
 E 8F2E AA 02
@@ -115,12 +118,9 @@ P3 March-C 4000-FFBF
 errors=0000
 P1 Checkerboard 0000-BFFF
 errors=0000
-P2 Adresa 0000-BFFF
-errors=0000
-P3 March-C 0000-BFFF
-errors=0000
 ...
 DONE errors_total=0002
+Halting.
 ```
 
 - `E AAAA EE GG` — adresa chyby, očekávaná hodnota, přijatá hodnota (hex)
@@ -128,6 +128,17 @@ DONE errors_total=0002
 - Max. 16 detailních řádků na průchod, dál jen čítač
 
 Při chybě ve fázi 0: `E0 STACKBLOCK AAAA EE GG` + `HALT`
+
+## Indikace LED
+
+Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
+
+| Stav | Zelená | Žlutá |
+|------|--------|-------|
+| Normální provoz / mezi bajty | zhasnuta | zhasnuta |
+| Vysílání po sériové lince | zhasnuta | bliká (kopíruje TX bit) |
+| Konec testu — bez chyb | svítí | zhasnuta |
+| Konec testu — nalezeny chyby | svítí | svítí |
 
 ## Build
 

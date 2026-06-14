@@ -12,8 +12,8 @@ PORT10  EQU 0AH
 CTRL_ROM EQU 00H        ; VEN=0, MP0=0, MP1=0 (ROM dole)
 CTRL_RAM EQU 02H        ; VEN=0, MP0=0, MP1=1 (RAM dole)
 
-; Port10 klidovy stav: bit2=1 (mark/TX), bit3=1 (/STB neaktivni)
-PORT10_IDLE EQU 0CH     ; 0000_1100
+; Port10 klidovy stav: bit2=1 (mark/TX), bit3=1 (/STB neaktivni), LED off=1
+PORT10_IDLE EQU 0FH     ; 0000_1111  (bit0=green off, bit1=yellow off)
 
 ; ============================================================
 ; Parametry
@@ -78,6 +78,37 @@ Nstop EQU 26
         rrc  l
         rrc  l                      ; 2x RRC = jemna kompenzace casovani stop bitu
         ld   a,PORT10_IDLE          ; stop + klid: bit2=1 (mark)
+        out  (PORT10),a
+        DELAYA Nstop
+    ENDM
+
+; TX_BYTE_BLINK: jako TX_BYTE, ale bit1 kopiruje vysílany bit (zluté LED blikají).
+; Pouzívat ve fazich 1+2 (kde je zasobnik). Viz TX_BYTE pro popis casovani.
+    MACRO TX_BYTE_BLINK
+        ld   l,a
+        ld   c,08H
+        ld   a,PORT10_IDLE & ~06H   ; start bit: TX=space(bit2=0), yellow=on(bit1=0)
+        out  (PORT10),a
+        rlc  l
+        rlc  l
+        nop
+        nop
+.txb:
+        DELAYA Nb
+        ld   a,l
+        and  04H                    ; izoluj TX bit (bit2)
+        ld   b,a                    ; uloz
+        rrca                        ; TX bit na bit1
+        or   b                      ; bit1 a bit2 oba = TX bit
+        or   PORT10_IDLE & ~06H     ; ostatni bity z klidoveho stavu
+        out  (PORT10),a
+        rrc  l
+        dec  c
+        jr   nz,.txb
+        DELAYA Nb
+        rrc  l
+        rrc  l
+        ld   a,PORT10_IDLE          ; stop: yellow=off, TX=mark
         out  (PORT10),a
         DELAYA Nstop
     ENDM
@@ -388,7 +419,7 @@ SENDHEX8_SF:
 SENDBYTE:
         push hl
         push bc
-        TX_BYTE
+        TX_BYTE_BLINK
         pop  bc
         pop  hl
         ret
@@ -1042,6 +1073,15 @@ p2_start:
         call p2_SENDCRLF
         ld   de,p2_MSG_HALT
         call p2_SENDSTR
+        ; HL = ERR_TOTAL (zachovano od ld hl,(ERR_TOTAL) vyse)
+        ; zelena = vzdy on (bit0=0), zluta = on jen pri chybe (bit1=0)
+        ld   a,h
+        or   l
+        ld   a,0CH              ; zelena=on, zluta=on (chyba)
+        jr   nz,p2_halt
+        or   02H                ; bez chyby: bit1=1 → zluta=off (0x0E)
+p2_halt:
+        out  (PORT10),a
         halt
 
 ; --- P1 (low 0000-3FFF) ---
@@ -1500,7 +1540,7 @@ p2_SEND_ERR_LINE:
 p2_SENDBYTE:
         push hl
         push bc
-        TX_BYTE
+        TX_BYTE_BLINK
         pop  bc
         pop  hl
         ret
