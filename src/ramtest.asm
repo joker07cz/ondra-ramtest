@@ -23,11 +23,11 @@ STACK_BLOCK_START EQU 0FFC0H
 STACK_BLOCK_SIZE  EQU 64
 STACK_BLOCK_END   EQU STACK_BLOCK_START + STACK_BLOCK_SIZE - 1
 
-RELOC_DST  EQU 08000H
+RELOC_DST  EQU 0C000H
 HIGH_START EQU 04000H
 HIGH_END   EQU 0FFBFH   ; horni hranice faze 1 (FFC0-FFFF = zasobnikovy blok, mimo testovany rozsah)
 LOW_START  EQU 00000H
-LOW_END    EQU 03FFFH
+LOW_END    EQU 0BFFFH
 
 ; ============================================================
 ; Casovaci konstanty (2 MHz, VEN=0, 9600 Bd 8N2)
@@ -948,14 +948,14 @@ P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
 ;
 ; Problem: dolni RAM (0000H-3FFFH) nelze testovat, kdyz z ni bezime
 ; (ROM je na 0000H-3FFFH pri MP1=0). Postup:
-;   1. LDIR zkopiruje relokacni blok (RELOC_SRC) do 8000H (RELOC_DST)
+;   1. LDIR zkopiruje relokacni blok (RELOC_SRC) do C000H (RELOC_DST)
 ;      v jiz overene horni RAM.
 ;   2. JP RELOC_DST — skocime do kopie kodu.
 ;   3. p2_start hned provede OUT (PORT3),CTRL_RAM: MP1=1, ROM zmizi,
 ;      dolni RAM se objevi. Od tohoto okamziku bezime jen z RAM.
 ;
 ; DISP/ENT je SjASMPlus direktiva: DISP RELOC_DST rici assembleru,
-; ze vsechny adresy v bloku se maji pocitat jako by kod byl na 8000H
+; ze vsechny adresy v bloku se maji pocitat jako by kod byl na C000H
 ; (tj. JP, LD HL,lbl atd. pouziji relokovanou adresu), ale fyzicky
 ; se kod zapise od RELOC_SRC. ENT ukonci DISP blok.
 ;
@@ -968,7 +968,7 @@ P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
 
 phase2:
         ld   hl,RELOC_SRC           ; zdroj: relokacni blok v ROM
-        ld   de,RELOC_DST           ; cil: 8000H v overene horni RAM
+        ld   de,RELOC_DST           ; cil: C000H v overene horni RAM
         ld   bc,RELOC_END - RELOC_SRC
         ldir                        ; zkopiruj blok
         jp   RELOC_DST              ; skoc do kopie; od ted bezime z 8000H
@@ -1017,7 +1017,7 @@ p2_P1_TEST:
         call p2_PASS_INIT
 
         ld   hl,LOW_START
-        ld   bc,04000H
+        ld   bc,0C000H
 .w1:    ld   a,l
         and  01H
         ld   a,055H
@@ -1031,7 +1031,7 @@ p2_P1_TEST:
         jr   nz,.w1
 
         ld   hl,LOW_START
-        ld   bc,04000H
+        ld   bc,0C000H
 .v1:    ld   a,l
         and  01H
         ld   c,055H
@@ -1050,7 +1050,7 @@ p2_P1_TEST:
         jr   nz,.v1
 
         ld   hl,LOW_START
-        ld   bc,04000H
+        ld   bc,0C000H
 .w2:    ld   a,l
         and  01H
         ld   a,0AAH
@@ -1064,7 +1064,7 @@ p2_P1_TEST:
         jr   nz,.w2
 
         ld   hl,LOW_START
-        ld   bc,04000H
+        ld   bc,0C000H
 .v2:    ld   a,l
         and  01H
         ld   c,0AAH
@@ -1091,7 +1091,7 @@ p2_P2_TEST:
         call p2_PASS_INIT
 
         ld   hl,LOW_START
-        ld   bc,04000H
+        ld   bc,0C000H
 .write: ld   a,h
         xor  l
         ld   (hl),a
@@ -1102,7 +1102,7 @@ p2_P2_TEST:
         jr   nz,.write
 
         ld   hl,LOW_START
-        ld   bc,04000H
+        ld   bc,0C000H
 .verify:
         ld   a,h
         xor  l
@@ -1127,7 +1127,7 @@ p2_P3_TEST:
         call p2_PASS_INIT
 
         ld   hl,LOW_START           ; E1: asc(w0)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m1:    ld   (hl),000H
         inc  hl
         dec  bc
@@ -1136,7 +1136,7 @@ p2_P3_TEST:
         jr   nz,.m1
 
         ld   hl,LOW_START           ; E2: asc(r0,w1)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m2:    ld   a,(hl)
         or   a
         jr   z,.m2ok
@@ -1151,7 +1151,7 @@ p2_P3_TEST:
         jr   nz,.m2
 
         ld   hl,LOW_START           ; E3: asc(r1,w0)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m3:    ld   a,(hl)
         cp   0FFH
         jr   z,.m3ok
@@ -1166,7 +1166,7 @@ p2_P3_TEST:
         jr   nz,.m3
 
         ld   hl,LOW_END             ; E4: desc(r0,w1)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m4:    ld   a,(hl)
         or   a
         jr   z,.m4ok
@@ -1181,7 +1181,7 @@ p2_P3_TEST:
         jr   nz,.m4
 
         ld   hl,LOW_END             ; E5: desc(r1,w0)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m5:    ld   a,(hl)
         cp   0FFH
         jr   z,.m5ok
@@ -1196,7 +1196,7 @@ p2_P3_TEST:
         jr   nz,.m5
 
         ld   hl,LOW_START           ; E6: asc(r0)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m6:    ld   a,(hl)
         or   a
         jr   z,.m6ok
@@ -1219,7 +1219,7 @@ p2_P4_TEST:
         call p2_PASS_INIT
 
         ld   hl,LOW_START           ; E1: asc(w0)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m1:    ld   (hl),000H
         inc  hl
         dec  bc
@@ -1228,7 +1228,7 @@ p2_P4_TEST:
         jr   nz,.m1
 
         ld   hl,LOW_START           ; E2: asc(r0,w1,r1,w0,r0,w1)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m2:    ld   a,(hl)
         or   a
         jr   z,.r0a
@@ -1257,7 +1257,7 @@ p2_P4_TEST:
         jr   nz,.m2
 
         ld   hl,LOW_START           ; E3: asc(r1,w0,w1)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m3:    ld   a,(hl)
         cp   0FFH
         jr   z,.r1b
@@ -1273,7 +1273,7 @@ p2_P4_TEST:
         jr   nz,.m3
 
         ld   hl,LOW_END             ; E4: desc(r1,w0,w1,w0)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m4:    ld   a,(hl)
         cp   0FFH
         jr   z,.r1c
@@ -1290,7 +1290,7 @@ p2_P4_TEST:
         jr   nz,.m4
 
         ld   hl,LOW_END             ; E5: desc(r0,w1,w0)
-        ld   bc,04000H
+        ld   bc,0C000H
 .m5:    ld   a,(hl)
         or   a
         jr   z,.r0c
@@ -1323,7 +1323,7 @@ p2_P5_TEST:
         ld   c,(hl)
 
         ld   hl,LOW_START           ; fill P
-        ld   bc,04000H
+        ld   bc,0C000H
 .fill:  ld   (hl),c
         inc  hl
         dec  bc
@@ -1332,7 +1332,7 @@ p2_P5_TEST:
         jr   nz,.fill
 
         ld   hl,LOW_START           ; asc(rP, w!P)
-        ld   bc,04000H
+        ld   bc,0C000H
 .fwd:   ld   a,(hl)
         cp   c
         jr   z,.fwdok
@@ -1349,7 +1349,7 @@ p2_P5_TEST:
         jr   nz,.fwd
 
         ld   hl,LOW_END             ; desc(r!P, wP)
-        ld   bc,04000H
+        ld   bc,0C000H
 .bwd:   ld   a,c
         cpl
         ld   d,a
@@ -1508,14 +1508,14 @@ p2_MSG_CRLF:    DB 13,10,0
 p2_MSG_ERR:     DB "E ",0
 p2_MSG_ERRORS:  DB "errors=",0
 p2_MSG_DONE:    DB "DONE errors_total=",0
-p2_MSG_P1:      DB "P1 Checkerboard 0000-3FFF",13,10,0
-p2_MSG_P2:      DB "P2 Adresa 0000-3FFF",13,10,0
-p2_MSG_P3:      DB "P3 March-C 0000-3FFF",13,10,0
+p2_MSG_P1:      DB "P1 Checkerboard 0000-BFFF",13,10,0
+p2_MSG_P2:      DB "P2 Adresa 0000-BFFF",13,10,0
+p2_MSG_P3:      DB "P3 March-C 0000-BFFF",13,10,0
     IFDEF MARCH_B
-p2_MSG_P4:      DB "P4 March-B 0000-3FFF",13,10,0
+p2_MSG_P4:      DB "P4 March-B 0000-BFFF",13,10,0
     ENDIF
     IFDEF MOVINV
-p2_MSG_P5:      DB "P5 MovInv 0000-3FFF",13,10,0
+p2_MSG_P5:      DB "P5 MovInv 0000-BFFF",13,10,0
     ENDIF
 
         ENT

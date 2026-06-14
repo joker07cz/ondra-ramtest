@@ -22,7 +22,9 @@ Otestuje blok `FFC0–FFFF` (64 B) redukovanou sadou (checkerboard + March C−)
 Otestuje `4000–FFBF` průchody P1–P3 (volitelně P4/P5). Chyby hlásí průběžně po sériové lince. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje.
 
 ### Fáze 2 — dolní RAM
-Zkopíruje testovací kód do ověřené horní RAM (`8000H`), přeskočí tam a odpojí ROM (`MP1=1`). Otestuje `0000–3FFF` stejnými průchody. Kód i zásobník zůstávají v horní RAM, mimo testovaný rozsah.
+Zkopíruje testovací kód do ověřené horní RAM (`C000H`), přeskočí tam a odpojí ROM (`MP1=1`). Otestuje `0000–BFFF` stejnými průchody. Kód i zásobník zůstávají v horní RAM, mimo testovaný rozsah.
+
+Rozsah `0000–BFFF` je záměrně velký: P2 (adresová jednoznačnost) tak odhalí i aliasování **mezi** dolní a horní RAM — např. adresová linka A14 zaseklá na 1 by způsobila, že `0000–3FFF` i `4000–7FFF` míří na stejné fyzické buňky. S kratším rozsahem by se tato chyba přehlédla.
 
 ### Fáze 3 — závěr
 Souhrnná zpráva `DONE errors_total=XXXX` + `HALT`.
@@ -103,6 +105,12 @@ P2 Adresa 4000-FFBF
 errors=0000
 P3 March-C 4000-FFBF
 errors=0000
+P1 Checkerboard 0000-BFFF
+errors=0000
+P2 Adresa 0000-BFFF
+errors=0000
+P3 March-C 0000-BFFF
+errors=0000
 ...
 DONE errors_total=0002
 ```
@@ -134,9 +142,9 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 |-----------|---------|-------|
 | `STACK_BLOCK_START` | `FFC0H` | Začátek ověřovacího bloku; ERR proměnné jsou na FFC0H-FFC4H (dno bloku) |
 | `STACK_BLOCK_SIZE` | 64 | Velikost bloku v bajtech (min. 33 B: 26 zásobník + 5 ERR vars + 2 rezerva) |
-| `RELOC_DST` | `8000H` | Cíl relokace kódu fáze 2 |
+| `RELOC_DST` | `C000H` | Cíl relokace kódu fáze 2 |
 | `HIGH_START` / `HIGH_END` | `4000H` / `FFBFH` | Rozsah fáze 1 (FFC0H-FFFFH je zásobníkový blok, mimo test) |
-| `LOW_START` / `LOW_END` | `0000H` / `3FFFH` | Rozsah fáze 2 |
+| `LOW_START` / `LOW_END` | `0000H` / `BFFFH` | Rozsah fáze 2 (záměrně překrývá spodek fáze 1 kvůli detekci cross-range aliasů) |
 
 ## Kalibrace sériové linky
 
