@@ -3,3 +3,7 @@ tools/
 
 # Build výstupy
 build/
+
+# Lokální / soukromé — nepushovat
+CLAUDE.local.md
+zadani_ramtest_ondra.md
