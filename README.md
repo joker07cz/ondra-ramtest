@@ -16,7 +16,7 @@ Test probíhá ve třech fázích, aby nikdy nepoužíval neověřenou RAM:
 ### Fáze 0 — bootstrap bez zásobníku
 Vstup na `0000H` po resetu. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
 
-Otestuje blok `FFC0–FFFF` (64 B) redukovanou sadou (checkerboard + March C−). Při chybě: sériový výpis + `HALT`. Při úspěchu: nastaví zásobník a přejde do fáze 1.
+Otestuje blok `FFC0–FFFF` (64 B) redukovanou sadou (checkerboard + March C−). Při chybě: sériový výpis + vstup do `blink_diag` (nekonečná zvukově-LED diagnostika chybných bitů). Při úspěchu: nastaví zásobník a přejde do fáze 1.
 
 ### Fáze 1 — horní RAM
 Otestuje `4000–FFBF` průchody P1–P3 (volitelně P4/P5). Chyby hlásí průběžně po sériové lince. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje.
@@ -27,7 +27,22 @@ Zkopíruje testovací kód do ověřené horní RAM (`C000H`), přeskočí tam a
 Rozsah `0000–BFFF` je záměrně velký: P2 (adresová jednoznačnost) tak odhalí i aliasování **mezi** dolní a horní RAM — např. adresová linka A14 zaseklá na 1 by způsobila, že `0000–3FFF` i `4000–7FFF` míří na stejné fyzické buňky. S kratším rozsahem by se tato chyba přehlédla.
 
 ### Fáze 3 — závěr
-Souhrnná zpráva `DONE errors_total=XXXX` + `Halting.` + `HALT`.
+Souhrnná zpráva `DONE errors_total=XXXX` + `Halting.` + vstup do `blink_diag`. Bez chyb: nekonečně bliká zelenou LED s vysokým tónem (8× — jeden blik na bit). S chybami: vadné bity blikají žlutě s nižším tónem.
+
+## Zvukově-LED diagnostika (blink_diag)
+
+Bez nutnosti sériového připojení — indikuje, **který DRAM čip (bit) selhal**.
+
+Po dokončení všech testů (nebo při chybě ve fázi 0) vstoupí program do nekonečné smyčky `blink_diag`. Zobrazí všech 8 bitů postupně od nejnižšího:
+
+| Bit | Zelená LED | Žlutá LED | Tón | Význam |
+|-----|-----------|-----------|-----|--------|
+| správný | svítí 0,3 s | zhasnuta | 7 (~1,5 kHz) | chip OK |
+| chybný | zhasnuta | svítí 0,3 s | 3 (~600 Hz) | chip vadný |
+
+Mezi bity je 0,5 s pauza, po odblinkování všech 8 bitů následuje 2 s přestávka, pak cyklus znovu. Každý bit odpovídá jednomu fyzickému DRAM čipu.
+
+Rutina `blink_diag` je uložena v ROM (od adresy `019FH`) a nevyužívá zásobník — funguje tedy i při chybě zásobníkového bloku (fáze 0).
 
 ## NMI restart
 
@@ -121,13 +136,14 @@ errors=0000
 ...
 DONE errors_total=0002
 Halting.
+[→ blink_diag]
 ```
 
 - `E AAAA EE GG` — adresa chyby, očekávaná hodnota, přijatá hodnota (hex)
 - Vadné bity: `EE XOR GG` (např. `AA XOR 8A = 20H = bit 5`) → každý bit odpovídá jednomu DRAM čipu
 - Max. 16 detailních řádků na průchod, dál jen čítač
 
-Při chybě ve fázi 0: `E0 STACKBLOCK AAAA EE GG` + `HALT`
+Při chybě ve fázi 0: `E0 STACKBLOCK AAAA EE GG` + vstup do `blink_diag`
 
 ## Indikace LED
 
@@ -137,8 +153,8 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 |------|--------|-------|
 | Normální provoz / mezi bajty | zhasnuta | zhasnuta |
 | Vysílání po sériové lince | zhasnuta | bliká (kopíruje TX bit) |
-| Konec testu — bez chyb | svítí | zhasnuta |
-| Konec testu — nalezeny chyby | svítí | svítí |
+| blink_diag — správný bit | bliká | zhasnuta |
+| blink_diag — chybný bit | zhasnuta | bliká |
 
 ## Build
 
@@ -151,7 +167,7 @@ build.bat MOVINV       ; přidá P5 Moving inversions
 build.bat MARCH_B MOVINV
 ```
 
-Výstup: `build/ramtest.bin` — surový ROM image (nahrát jako ROM do patice).
+Výstup: `build/ramtest.bin` — surový ROM image. Cílová patice: **2764** (8 kB); základní build se vejde i do 2716, ale nedoporučuje se (blink_diag nevejde).
 
 ## Parametry
 
@@ -159,8 +175,8 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 
 | Konstanta | Default | Popis |
 |-----------|---------|-------|
-| `STACK_BLOCK_START` | `FFC0H` | Začátek ověřovacího bloku; ERR proměnné jsou na FFC0H-FFC4H (dno bloku) |
-| `STACK_BLOCK_SIZE` | 64 | Velikost bloku v bajtech (min. 33 B: 26 zásobník + 5 ERR vars + 2 rezerva) |
+| `STACK_BLOCK_START` | `FFC0H` | Začátek ověřovacího bloku; ERR proměnné jsou na FFC0H-FFC5H (dno bloku) |
+| `STACK_BLOCK_SIZE` | 64 | Velikost bloku v bajtech (min. 34 B: 26 zásobník + 6 ERR vars + 2 rezerva) |
 | `RELOC_DST` | `C000H` | Cíl relokace kódu fáze 2 |
 | `HIGH_START` / `HIGH_END` | `4000H` / `FFBFH` | Rozsah fáze 1 (FFC0H-FFFFH je zásobníkový blok, mimo test) |
 | `LOW_START` / `LOW_END` | `0000H` / `BFFFH` | Rozsah fáze 2 (záměrně překrývá spodek fáze 1 kvůli detekci cross-range aliasů) |
