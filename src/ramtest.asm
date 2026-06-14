@@ -834,11 +834,568 @@ P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
     ENDIF
 
 ; ============================================================
-; Faze 2 — TODO (relokace + test LOW_START..LOW_END)
+; Faze 2 — relokace do horni RAM, test dolni RAM (0000H-3FFFH)
+;
+; Relokacni blok je self-contained (vlastni TX rutiny + retezce).
+; Po JP RELOC_DST se spusti z 8000H; OUT (3),02H odpoji ROM.
+; Zasobnik (FF00-FFFF) a kod (8000H+) jsou v overene horni RAM.
+; LOW_COUNT = LOW_END - LOW_START + 1 = 4000H = 16384 iteraci.
 ; ============================================================
 
 phase2:
+        ld   hl,RELOC_SRC
+        ld   de,RELOC_DST
+        ld   bc,RELOC_END - RELOC_SRC
+        ldir
+        jp   RELOC_DST
+
+RELOC_SRC:
+        DISP RELOC_DST
+
+p2_start:
+        ld   a,CTRL_RAM
+        out  (PORT3),a
+
+        ld   de,p2_MSG_P1
+        call p2_SENDSTR
+        call p2_P1_TEST
+
+        ld   de,p2_MSG_P2
+        call p2_SENDSTR
+        call p2_P2_TEST
+
+        ld   de,p2_MSG_P3
+        call p2_SENDSTR
+        call p2_P3_TEST
+
+    IFDEF MARCH_B
+        ld   de,p2_MSG_P4
+        call p2_SENDSTR
+        call p2_P4_TEST
+    ENDIF
+
+    IFDEF MOVINV
+        ld   de,p2_MSG_P5
+        call p2_SENDSTR
+        call p2_P5_TEST
+    ENDIF
+
+        ld   de,p2_MSG_DONE
+        call p2_SENDSTR
+        ld   hl,(ERR_TOTAL)
+        call p2_SENDHEX16
+        call p2_SENDCRLF
         halt
+
+; --- P1 (low 0000-3FFF) ---
+
+p2_P1_TEST:
+        call p2_PASS_INIT
+
+        ld   hl,LOW_START
+        ld   bc,04000H
+.w1:    ld   a,l
+        and  01H
+        ld   a,055H
+        jr   z,.e1
+        ld   a,0AAH
+.e1:    ld   (hl),a
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.w1
+
+        ld   hl,LOW_START
+        ld   bc,04000H
+.v1:    ld   a,l
+        and  01H
+        ld   c,055H
+        jr   z,.e2
+        ld   c,0AAH
+.e2:    ld   a,(hl)
+        cp   c
+        jr   z,.ok1
+        ld   d,c
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.ok1:   inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.v1
+
+        ld   hl,LOW_START
+        ld   bc,04000H
+.w2:    ld   a,l
+        and  01H
+        ld   a,0AAH
+        jr   z,.e3
+        ld   a,055H
+.e3:    ld   (hl),a
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.w2
+
+        ld   hl,LOW_START
+        ld   bc,04000H
+.v2:    ld   a,l
+        and  01H
+        ld   c,0AAH
+        jr   z,.e4
+        ld   c,055H
+.e4:    ld   a,(hl)
+        cp   c
+        jr   z,.ok2
+        ld   d,c
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.ok2:   inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.v2
+
+        call p2_PASS_DONE
+        ret
+
+; --- P2 (low) ---
+
+p2_P2_TEST:
+        call p2_PASS_INIT
+
+        ld   hl,LOW_START
+        ld   bc,04000H
+.write: ld   a,h
+        xor  l
+        ld   (hl),a
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.write
+
+        ld   hl,LOW_START
+        ld   bc,04000H
+.verify:
+        ld   a,h
+        xor  l
+        ld   d,a
+        ld   a,(hl)
+        cp   d
+        jr   z,.ok
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.ok:    inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.verify
+
+        call p2_PASS_DONE
+        ret
+
+; --- P3 March C- (low) ---
+
+p2_P3_TEST:
+        call p2_PASS_INIT
+
+        ld   hl,LOW_START           ; E1: asc(w0)
+        ld   bc,04000H
+.m1:    ld   (hl),000H
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m1
+
+        ld   hl,LOW_START           ; E2: asc(r0,w1)
+        ld   bc,04000H
+.m2:    ld   a,(hl)
+        or   a
+        jr   z,.m2ok
+        ld   d,000H
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.m2ok:  ld   (hl),0FFH
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m2
+
+        ld   hl,LOW_START           ; E3: asc(r1,w0)
+        ld   bc,04000H
+.m3:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.m3ok
+        ld   d,0FFH
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.m3ok:  ld   (hl),000H
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m3
+
+        ld   hl,LOW_END             ; E4: desc(r0,w1)
+        ld   bc,04000H
+.m4:    ld   a,(hl)
+        or   a
+        jr   z,.m4ok
+        ld   d,000H
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.m4ok:  ld   (hl),0FFH
+        dec  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m4
+
+        ld   hl,LOW_END             ; E5: desc(r1,w0)
+        ld   bc,04000H
+.m5:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.m5ok
+        ld   d,0FFH
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.m5ok:  ld   (hl),000H
+        dec  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m5
+
+        ld   hl,LOW_START           ; E6: asc(r0)
+        ld   bc,04000H
+.m6:    ld   a,(hl)
+        or   a
+        jr   z,.m6ok
+        ld   d,000H
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.m6ok:  inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m6
+
+        call p2_PASS_DONE
+        ret
+
+    IFDEF MARCH_B
+; --- P4 March B (low, volitelne) ---
+
+p2_P4_TEST:
+        call p2_PASS_INIT
+
+        ld   hl,LOW_START           ; E1: asc(w0)
+        ld   bc,04000H
+.m1:    ld   (hl),000H
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m1
+
+        ld   hl,LOW_START           ; E2: asc(r0,w1,r1,w0,r0,w1)
+        ld   bc,04000H
+.m2:    ld   a,(hl)
+        or   a
+        jr   z,.r0a
+        ld   d,000H
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.r0a:   ld   (hl),0FFH
+        ld   a,(hl)
+        cp   0FFH
+        jr   z,.r1a
+        ld   d,0FFH
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.r1a:   ld   (hl),000H
+        ld   a,(hl)
+        or   a
+        jr   z,.r0b
+        ld   d,000H
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.r0b:   ld   (hl),0FFH
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m2
+
+        ld   hl,LOW_START           ; E3: asc(r1,w0,w1)
+        ld   bc,04000H
+.m3:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.r1b
+        ld   d,0FFH
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.r1b:   ld   (hl),000H
+        ld   (hl),0FFH
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m3
+
+        ld   hl,LOW_END             ; E4: desc(r1,w0,w1,w0)
+        ld   bc,04000H
+.m4:    ld   a,(hl)
+        cp   0FFH
+        jr   z,.r1c
+        ld   d,0FFH
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.r1c:   ld   (hl),000H
+        ld   (hl),0FFH
+        ld   (hl),000H
+        dec  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m4
+
+        ld   hl,LOW_END             ; E5: desc(r0,w1,w0)
+        ld   bc,04000H
+.m5:    ld   a,(hl)
+        or   a
+        jr   z,.r0c
+        ld   d,000H
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.r0c:   ld   (hl),0FFH
+        ld   (hl),000H
+        dec  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.m5
+
+        call p2_PASS_DONE
+        ret
+    ENDIF
+
+    IFDEF MOVINV
+; --- P5 Moving inversions (low, volitelne) ---
+
+p2_P5_TEST:
+        call p2_PASS_INIT
+
+        ld   b,4
+        ld   hl,p2_P5_BKGND
+
+.bg:    push bc
+        push hl
+        ld   c,(hl)
+
+        ld   hl,LOW_START           ; fill P
+        ld   bc,04000H
+.fill:  ld   (hl),c
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.fill
+
+        ld   hl,LOW_START           ; asc(rP, w!P)
+        ld   bc,04000H
+.fwd:   ld   a,(hl)
+        cp   c
+        jr   z,.fwdok
+        ld   d,c
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.fwdok: ld   a,c
+        cpl
+        ld   (hl),a
+        inc  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.fwd
+
+        ld   hl,LOW_END             ; desc(r!P, wP)
+        ld   bc,04000H
+.bwd:   ld   a,c
+        cpl
+        ld   d,a
+        ld   a,(hl)
+        cp   d
+        jr   z,.bwdok
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.bwdok: ld   (hl),c
+        dec  hl
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.bwd
+
+        pop  hl
+        inc  hl
+        pop  bc
+        djnz .bg
+
+        call p2_PASS_DONE
+        ret
+
+p2_P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
+    ENDIF
+
+; --- Pomocne rutiny (self-contained) ---
+
+p2_PASS_INIT:
+        xor  a
+        ld   (ERR_PASS),a
+        ld   (ERR_PASS+1),a
+        ld   (ERR_SHOWN),a
+        ret
+
+p2_PASS_DONE:
+        push de
+        push hl
+        ld   de,p2_MSG_ERRORS
+        call p2_SENDSTR
+        ld   hl,(ERR_PASS)
+        call p2_SENDHEX16
+        call p2_SENDCRLF
+        pop  hl
+        pop  de
+        ret
+
+p2_SEND_ERR_LINE:
+        push hl
+        push de
+
+        ld   hl,(ERR_TOTAL)
+        inc  hl
+        ld   (ERR_TOTAL),hl
+
+        ld   hl,(ERR_PASS)
+        inc  hl
+        ld   (ERR_PASS),hl
+
+        ld   a,(ERR_SHOWN)
+        cp   16
+        jr   nc,.skip
+
+        inc  a
+        ld   (ERR_SHOWN),a
+
+        pop  de
+        pop  hl
+        push de
+        push hl
+        ld   de,p2_MSG_ERR
+        call p2_SENDSTR
+        pop  hl
+        call p2_SENDHEX16
+        ld   a,' '
+        call p2_SENDBYTE
+        pop  de
+        ld   a,d
+        call p2_SENDHEX8
+        ld   a,' '
+        call p2_SENDBYTE
+        ld   a,e
+        call p2_SENDHEX8
+        call p2_SENDCRLF
+        ret
+
+.skip:  pop  de
+        pop  hl
+        ret
+
+p2_SENDBYTE:
+        push hl
+        push bc
+        TX_BYTE
+        pop  bc
+        pop  hl
+        ret
+
+p2_SENDSTR:
+        push de
+        push af
+.next:  ld   a,(de)
+        or   a
+        jr   z,.done
+        inc  de
+        call p2_SENDBYTE
+        jr   .next
+.done:  pop  af
+        pop  de
+        ret
+
+p2_SENDHEX8:
+        push bc
+        push af
+        ld   b,a
+        rrca
+        rrca
+        rrca
+        rrca
+        and  0FH
+        add  a,'0'
+        cp   '9'+1
+        jr   c,.h1
+        add  a,7
+.h1:    call p2_SENDBYTE
+        ld   a,b
+        and  0FH
+        add  a,'0'
+        cp   '9'+1
+        jr   c,.l1
+        add  a,7
+.l1:    call p2_SENDBYTE
+        pop  af
+        pop  bc
+        ret
+
+p2_SENDHEX16:
+        push af
+        ld   a,h
+        call p2_SENDHEX8
+        ld   a,l
+        call p2_SENDHEX8
+        pop  af
+        ret
+
+p2_SENDCRLF:
+        push de
+        ld   de,p2_MSG_CRLF
+        call p2_SENDSTR
+        pop  de
+        ret
+
+; --- Retezce (v reloc bloku na 8000H+) ---
+
+p2_MSG_CRLF:    DB 13,10,0
+p2_MSG_ERR:     DB "E ",0
+p2_MSG_ERRORS:  DB "errors=",0
+p2_MSG_DONE:    DB "DONE errors_total=",0
+p2_MSG_P1:      DB "P1 Checkerboard 0000-3FFF",13,10,0
+p2_MSG_P2:      DB "P2 Adresa 0000-3FFF",13,10,0
+p2_MSG_P3:      DB "P3 March-C 0000-3FFF",13,10,0
+    IFDEF MARCH_B
+p2_MSG_P4:      DB "P4 March-B 0000-3FFF",13,10,0
+    ENDIF
+    IFDEF MOVINV
+p2_MSG_P5:      DB "P5 MovInv 0000-3FFF",13,10,0
+    ENDIF
+
+        ENT
+RELOC_END:
 
 ; ============================================================
 ; Zpravy
