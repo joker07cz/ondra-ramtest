@@ -15,6 +15,10 @@ CTRL_RAM EQU 02H        ; VEN=0, MP0=0, MP1=1 (RAM dole)
 ; Port10 klidovy stav: bit2=1 (mark/TX), bit3=1 (/STB neaktivni), LED off=1
 PORT10_IDLE EQU 0FH     ; 0000_1111  (bit0=green off, bit1=yellow off)
 
+; Blikaci diagnostika (blink_diag): bity 7-5 = ton, ostatni z PORT10_IDLE
+BLINK_GOOD  EQU 0EEH    ; ton 7 (111) + zelena LED (bit0=0): spravny bit
+BLINK_BAD   EQU 02DH    ; ton 1 (001) + zluta LED (bit1=0): spatny bit
+
 ; ============================================================
 ; Parametry
 ; ============================================================
@@ -359,7 +363,66 @@ p0f_halting:
         jp   SENDSTR_SF
 
 p0f_halt:
-        halt
+        exx
+        ld   a,b                    ; B' = prijata hodnota
+        xor  c                      ; XOR C' (ocekavana) = chybne bity (1=chybny bit)
+        jp   blink_diag
+
+; ============================================================
+; Blikaci/pipaci diagnostika chybnych bitu.
+;
+; Vstup: A = bad_bits (bit n = 1 znamena chybny DRAM cip n).
+; Nikdy nevrati. Smycka: 8 bitu od LSB po MSB, pak 2 s pauza, dokola.
+;   Spravny bit (0): ton 7 + zelena LED, 0,3 s
+;   Spatny  bit (1): ton 1 + zluta LED,  0,3 s
+;   Mezera mezi bity: 0,5 s ticho
+;   Pauza mezi cykly: 2 s ticho
+; Pouziva D (rotujici bad_bits), E (pocitadlo), H (pauza), BC+A (delay).
+; ============================================================
+
+blink_diag:
+        ld   d,a                    ; D = bad_bits (po 8x RRCA = original)
+blink_diag_outer:
+        ld   e,8                    ; E = pocitadlo bitu
+blink_diag_bit:
+        ld   a,d
+        rrca                        ; bit0 → carry, A = rotovana kopie
+        ld   d,a                    ; uloz rotovany D pro dalsi iteraci
+        jr   c,blink_diag_bad
+        ld   a,BLINK_GOOD           ; spravny bit: ton 7 + zelena
+        jr   blink_diag_beep
+blink_diag_bad:
+        ld   a,BLINK_BAD            ; spatny bit: ton 1 + zluta
+blink_diag_beep:
+        out  (PORT10),a
+        ld   bc,23077               ; ~0,3 s @ 2 MHz (26 T/iter)
+blink_diag_d3:
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,blink_diag_d3
+        ld   a,PORT10_IDLE
+        out  (PORT10),a
+        ld   bc,38462               ; ~0,5 s mezera
+blink_diag_d5:
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,blink_diag_d5
+        dec  e
+        jr   nz,blink_diag_bit
+        ; 2 s pauza (4 x ~0,5 s)
+        ld   h,4
+blink_diag_d2:
+        ld   bc,38462
+blink_diag_d2i:
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,blink_diag_d2i
+        dec  h
+        jr   nz,blink_diag_d2
+        jr   blink_diag_outer
 
 ; ============================================================
 ; Seriove rutiny — BEZZASOBNIKOVE (faze 0)
@@ -487,23 +550,26 @@ SENDCRLF:
 ; "cp H,FFH; jr c" nasleduje "cp L,C0H; jr c" — to propusti adresy
 ; FF00H-FFBFH (H=FFH, L<C0H) a zastavi az na FFC0H (zasobnikovy blok).
 ;
-; Promenne na dne zasobnikoveho bloku (FFC0H-FFC4H, mimo testovany rozsah):
+; Promenne na dne zasobnikoveho bloku (FFC0H-FFC5H, mimo testovany rozsah):
 ;   ERR_TOTAL  FFC0H  2 B: celkovy pocet chyb vsech pruchodu (faze 1+2)
 ;   ERR_PASS   FFC2H  2 B: chyby aktualniho pruchodu
 ;   ERR_SHOWN  FFC4H  1 B: pocet vypsanych chybovych radku (max 16/pruchod)
+;   ERR_BITS   FFC5H  1 B: bitmapa chybnych bitu (OR vsech D XOR E pri chybe)
 ;
 ; Zasobnik roste od FFFFH dolu; max hloubka 26 B → nejnizsi SP = FFE6H,
-; coz je stale nad FFC5H (zasobnik nikdy neprepise ERR promenne).
+; coz je stale nad FFC6H (zasobnik nikdy neprepise ERR promenne).
 ; ============================================================
 
 ERR_TOTAL EQU STACK_BLOCK_START       ; FFC0H — 2 B, celkovy pocet chyb
 ERR_PASS  EQU STACK_BLOCK_START + 2   ; FFC2H — 2 B, chyby aktualniho pruchodu
 ERR_SHOWN EQU STACK_BLOCK_START + 4   ; FFC4H — 1 B, pocet vypsanych radku (max 16)
+ERR_BITS  EQU STACK_BLOCK_START + 5   ; FFC5H — 1 B, bitmapa chybnych bitu (OR vsech XOR)
 
 phase1:
         xor  a
         ld   (ERR_TOTAL),a
         ld   (ERR_TOTAL+1),a
+        ld   (ERR_BITS),a
 
         ld   de,MSG_P1
         call SENDSTR
@@ -556,6 +622,7 @@ PASS_DONE:
 
 ; SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
 ; Inkrementuje ERR_TOTAL a ERR_PASS. Tiskne radek pokud ERR_SHOWN < 16.
+; Akumuluje D XOR E do ERR_BITS (bitmapa chybnych bitu).
 ; Po navratu: HL a DE zachovany.
 ;
 ; Proc double push/pop: na vstupu push hl/push de ulozime originaly.
@@ -566,6 +633,12 @@ PASS_DONE:
 SEND_ERR_LINE:
         push hl
         push de
+        ld   a,d
+        xor  e
+        ld   c,a
+        ld   a,(ERR_BITS)
+        or   c
+        ld   (ERR_BITS),a
 
         ld   hl,(ERR_TOTAL)
         inc  hl
@@ -1081,8 +1154,11 @@ p2_start:
         jr   nz,p2_halt
         or   02H                ; bez chyby: bit1=1 → zluta=off (0x0E)
 p2_halt:
-        out  (PORT10),a
-        halt
+        out  (PORT10),a             ; LED stav (kratkodobe — blink_diag hned prebere)
+        ld   a,CTRL_ROM
+        out  (PORT3),a              ; MP1=0: ROM zpet na 0000H-3FFFH
+        ld   a,(ERR_BITS)
+        jp   blink_diag             ; ROM rutina; nikdy nevrati
 
 ; --- P1 (low 0000-3FFF) ---
 
@@ -1499,6 +1575,12 @@ p2_NMI_CODE_END:
 p2_SEND_ERR_LINE:
         push hl
         push de
+        ld   a,d
+        xor  e
+        ld   c,a
+        ld   a,(ERR_BITS)
+        or   c
+        ld   (ERR_BITS),a
 
         ld   hl,(ERR_TOTAL)
         inc  hl
