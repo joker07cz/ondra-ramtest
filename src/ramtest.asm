@@ -17,7 +17,7 @@ PORT10_IDLE EQU 0FH     ; 0000_1111  (bit0=green off, bit1=yellow off)
 
 ; Blikaci diagnostika (blink_diag): bity 7-5 = ton, ostatni z PORT10_IDLE
 BLINK_GOOD  EQU 0EEH    ; ton 7 (111) + zelena LED (bit0=0): spravny bit
-BLINK_BAD   EQU 02DH    ; ton 1 (001) + zluta LED (bit1=0): spatny bit
+BLINK_BAD   EQU 06DH    ; ton 3 (011) + zluta LED (bit1=0): spatny bit
 
 ; ============================================================
 ; Parametry
