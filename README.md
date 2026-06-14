@@ -27,7 +27,15 @@ Zkopíruje testovací kód do ověřené horní RAM (`C000H`), přeskočí tam a
 Rozsah `0000–BFFF` je záměrně velký: P2 (adresová jednoznačnost) tak odhalí i aliasování **mezi** dolní a horní RAM — např. adresová linka A14 zaseklá na 1 by způsobila, že `0000–3FFF` i `4000–7FFF` míří na stejné fyzické buňky. S kratším rozsahem by se tato chyba přehlédla.
 
 ### Fáze 3 — závěr
-Souhrnná zpráva `DONE errors_total=XXXX` + `HALT`.
+Souhrnná zpráva `DONE errors_total=XXXX` + `Halting.` + `HALT`.
+
+## NMI restart
+
+Stisk NMI kdykoliv restartuje celý test od začátku.
+
+- **Fáze 0 a 1** (ROM na `0000–3FFF`): NMI handler je v ROM na adrese `0066H` — funguje vždy, i při chybovém `HALT` ve fázi 0.
+- **Fáze 2** (RAM na `0000–BFFF`): handler se instaluje do RAM na `0066H` před každým průchodem a obnovuje po jeho skončení. Funguje spolehlivě **mezi průchody** a **po finálním `HALT`**. Během aktivního průchodu ho test přepíše — NMI v tu chvíli nefunguje.
+- Handler v RAM navíc obnoví ROM režim (`MP1=0`) před skokem na `0000H`, takže restart vždy proběhne čistě.
 
 ## Testovací algoritmy
 
@@ -116,7 +124,7 @@ DONE errors_total=0002
 ```
 
 - `E AAAA EE GG` — adresa chyby, očekávaná hodnota, přijatá hodnota (hex)
-- `E XOR GOT` → vadné bity → vadný čip
+- Vadné bity: `EE XOR GG` (např. `AA XOR 8A = 20H = bit 5`) → každý bit odpovídá jednomu DRAM čipu
 - Max. 16 detailních řádků na průchod, dál jen čítač
 
 Při chybě ve fázi 0: `E0 STACKBLOCK AAAA EE GG` + `HALT`

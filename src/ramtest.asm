@@ -94,6 +94,17 @@ reset:
         out  (PORT3),a
         ld   a,PORT10_IDLE
         out  (PORT10),a
+        jp   phase0
+
+        DEFS 0066H-$,0  ; vyplneni do NMI vektoru
+
+; NMI vektor — restart celeho testu.
+; XOR A (=CTRL_ROM=0) + OUT PORT3 je bezpecne i v ROM rezimu (idempotentni).
+; V RAM rezimu (faze 2) obnovi ROM a pak skoci na reset.
+        ORG  0066H
+nmi:    xor  a
+        out  (PORT3),a
+        jp   0000H
 
 ; ============================================================
 ; Faze 0 — test STACK_BLOCK (FFC0H-FFFFH), ciste v registrech
@@ -295,6 +306,11 @@ p0f_got:
 
 p0f_crlf:
         ld   de,MSG_CRLF
+        ld   ix,p0f_halting
+        jp   SENDSTR_SF
+
+p0f_halting:
+        ld   de,MSG_HALT
         ld   ix,p0f_halt
         jp   SENDSTR_SF
 
@@ -980,6 +996,8 @@ p2_start:
         ld   a,CTRL_RAM
         out  (PORT3),a              ; MP1=1: ROM odpojena, dolni RAM aktivni
 
+        call p2_install_nmi         ; NMI handler do 0066H (test ho prepise, obnovi se v PASS_DONE)
+
         ld   de,p2_MSG_P1
         call p2_SENDSTR
         call p2_P1_TEST
@@ -1009,6 +1027,8 @@ p2_start:
         ld   hl,(ERR_TOTAL)
         call p2_SENDHEX16
         call p2_SENDCRLF
+        ld   de,p2_MSG_HALT
+        call p2_SENDSTR
         halt
 
 ; --- P1 (low 0000-3FFF) ---
@@ -1395,7 +1415,30 @@ p2_PASS_DONE:
         call p2_SENDCRLF
         pop  hl
         pop  de
+        call p2_install_nmi         ; obnov NMI handler po pruchodu (test ho prepsala)
         ret
+
+; Nainstaluje NMI handler do RAM na adresu 0066H.
+; Handler: XOR A / OUT (PORT3),A / JP 0000H (6 bajtu).
+; V RAM rezimu obnovi ROM (MP1=0) a restartuje. V ROM rezimu je idempotentni.
+p2_install_nmi:
+        push hl
+        push de
+        push bc
+        ld   hl,p2_NMI_CODE
+        ld   de,0066H
+        ld   bc,p2_NMI_CODE_END - p2_NMI_CODE
+        ldir
+        pop  bc
+        pop  de
+        pop  hl
+        ret
+
+p2_NMI_CODE:
+        DB   0AFH               ; XOR A  (= CTRL_ROM = 0)
+        DB   0D3H, PORT3        ; OUT (PORT3),A
+        DB   0C3H, 00H, 00H     ; JP 0000H
+p2_NMI_CODE_END:
 
 p2_SEND_ERR_LINE:
         push hl
@@ -1508,6 +1551,7 @@ p2_MSG_CRLF:    DB 13,10,0
 p2_MSG_ERR:     DB "E ",0
 p2_MSG_ERRORS:  DB "errors=",0
 p2_MSG_DONE:    DB "DONE errors_total=",0
+p2_MSG_HALT:    DB "Halting.",13,10,0
 p2_MSG_P1:      DB "P1 Checkerboard 0000-BFFF",13,10,0
 p2_MSG_P2:      DB "P2 Adresa 0000-BFFF",13,10,0
 p2_MSG_P3:      DB "P3 March-C 0000-BFFF",13,10,0
@@ -1526,6 +1570,7 @@ RELOC_END:
 ; ============================================================
 
 MSG_P0ERR:  DB "E0 STACKBLOCK ",0
+MSG_HALT:   DB "Halting.",13,10,0
 MSG_CRLF:   DB 13,10,0
 MSG_ERR:    DB "E ",0
 MSG_ERRORS: DB "errors=",0
