@@ -1474,7 +1474,9 @@ p2_PASS_DONE:
 
 ; Nainstaluje NMI handler do RAM na adresu 0066H.
 ; Handler: XOR A / OUT (PORT3),A / JP 0000H (6 bajtu).
-; V RAM rezimu obnovi ROM (MP1=0) a restartuje. V ROM rezimu je idempotentni.
+; Po OUT (MP1=0) uz CPU cte bajty z ROM — ale ROM ma na 0066H identicky kod
+; (stejny XOR A / OUT / JP 0000H), takze JP 0000H se provede spravne z ROM.
+; Predpoklad: ROM handler na 0066H musi byt bajt-po-bajtu stejny jako p2_NMI_CODE.
 p2_install_nmi:
         push hl
         push de
