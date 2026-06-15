@@ -67,7 +67,7 @@ Stisk NMI kdykoliv restartuje celý test od začátku.
 
 Zapíše střídavě `55H` (`01010101`) a `AAH` (`10101010`) podle parity adresy — sousední buňky mají vždy opačný vzor. Ověří, pak totéž s invertovaným vzorem (`AAH`/`55H`).
 
-Jde o rychlý smoke test. Výsledek vidíš po pár sekundách a hned indikuje hrubý stav paměti. Chytá stuck-at bity (bit trvale v 0 nebo v 1) a coupling uvnitř bajtu (nastavení jednoho bitu ovlivní jiný bit ve stejné buňce).
+Jde o rychlý smoke test. Výsledek je k dispozici po pár sekundách a hned indikuje hrubý stav paměti. Chytá stuck-at bity (bit trvale v 0 nebo v 1) a coupling uvnitř bajtu (nastavení jednoho bitu ovlivní jiný bit ve stejné buňce).
 
 ### P2 — Adresová jednoznačnost
 
@@ -159,7 +159,7 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 
 ## Build
 
-Potřebuješ [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
+Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
 
 ```bat
 build.bat              ; blink-only (P1–P5, bez sériového výstupu) → ~1552 B, vejde se do 2716
@@ -182,4 +182,4 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 
 ## Kalibrace sériové linky
 
-Časování je kalibrováno na **2 MHz, VEN=0** (9615 Bd, odchylka −0,5 %). Pokud terminál ukazuje rozsypaná data, zkus prohodit `PORT10_IDLE` a `PORT10_IDLE & ~04H` v makrech — polarita TX závisí na zapojení level-shifteru.
+Časování je kalibrováno na **2 MHz, VEN=0** (9615 Bd, odchylka −0,5 %). Při rozsypaných datech na terminálu je třeba prohodit `PORT10_IDLE` a `PORT10_IDLE & ~04H` v makrech — polarita TX závisí na zapojení level-shifteru.
