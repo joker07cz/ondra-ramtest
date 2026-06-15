@@ -1,6 +1,10 @@
 ; RAM test pro Tesla Ondra SPO 186
 ; Z80 @ 2 MHz, 64 kB DRAM, beh z ROM
 ; Asembler: SjASMPlus
+;
+; Kompilacni prepinace:
+;   --define SERIAL   zapne seriovy vystup (9600 Bd) a podrobny vypis chyb
+;                     bez tohoto prepinace: pouze zvukove/LED diagnostika (blink_diag)
 
 ; ============================================================
 ; Hardwarove konstanty
@@ -29,17 +33,17 @@ STACK_BLOCK_END   EQU STACK_BLOCK_START + STACK_BLOCK_SIZE - 1
 
 RELOC_DST  EQU 0C000H
 HIGH_START EQU 04000H
-HIGH_END   EQU 0FFBFH   ; horni hranice faze 1 (FFC0-FFFF = zasobnikovy blok, mimo testovany rozsah)
+HIGH_END   EQU 0FFBFH   ; horni hranice faze 1 (FFC0-FFFF = zasobnikovy blok)
 LOW_START  EQU 00000H
 LOW_END    EQU 0BFFFH
 
 ; ============================================================
-; Casovaci konstanty (2 MHz, VEN=0, 9600 Bd 8N2)
+; Casovaci konstanty (2 MHz, VEN=0, 9600 Bd 8N2) — jen pro SERIAL
 ; Perioda bitu = 1/9600 s = 104 us = 208 T pri 2 MHz.
 ; DELAYA n: smycka "ld a,n / dec a / jr nz" = 16n+2 T.
-; Nb=9 → 16*9+2 = 146 T; rezije smycky TX ~62 T → celkem ~208 T.
-; Nstop >= 2 bity stop = 416 T; 16*26+2 = 418 T (2 stop bity + klid).
 ; ============================================================
+
+    IFDEF SERIAL
 
 Nb    EQU 9
 Nstop EQU 26
@@ -54,40 +58,34 @@ Nstop EQU 26
         jr   nz,.dla
     ENDM
 
-; TX_BYTE: posle bajt v A seriove (LSB prvni, 8N2, mark=bit2 PORT10=1).
-; Nici: A, C, L. Zachovava: B, D, E, H, IX, IY. Nesaha do RAM.
-;
-; Postup: ulozi bajt do L, pak 2x RLC posune bit0 (LSB) na bit2 (TX pin).
-; Smycka 8x: DELAYA Nb (casovani), vymaskuje bit2 z L, odeslani, RRC L (dalsi bit).
-; Po smycce 2x RRC kompenzuje casovani posledniho bitu (nahrazuje chybejici DELAYA).
+; TX_BYTE: posle bajt v A seriove (LSB prvni, 8N2). Nici: A, C, L.
     MACRO TX_BYTE
         ld   l,a
         ld   c,08H                  ; pocitadlo 8 datovych bitu
         ld   a,PORT10_IDLE & ~04H   ; start bit: bit2=0 (space)
         out  (PORT10),a
         rlc  l
-        rlc  l                      ; bit0 (LSB) → bit2 (poloha TX pinu)
+        rlc  l                      ; bit0 (LSB) → bit2 (TX pin)
         nop
-        nop                         ; vyrovnani casovani start bitu se smyckou
+        nop
 .txb:
         DELAYA Nb
         ld   a,l
-        and  04H                    ; izoluj bit2 = aktualni datovy bit
-        or   PORT10_IDLE & ~04H     ; ostatni bity z klidoveho stavu
+        and  04H
+        or   PORT10_IDLE & ~04H
         out  (PORT10),a
-        rrc  l                      ; posun na dalsi bit
+        rrc  l
         dec  c
         jr   nz,.txb
-        DELAYA Nb                   ; dobehnuti posledniho datoveho bitu
+        DELAYA Nb
         rrc  l
-        rrc  l                      ; 2x RRC = jemna kompenzace casovani stop bitu
-        ld   a,PORT10_IDLE          ; stop + klid: bit2=1 (mark)
+        rrc  l
+        ld   a,PORT10_IDLE
         out  (PORT10),a
         DELAYA Nstop
     ENDM
 
-; TX_BYTE_BLINK: jako TX_BYTE, ale bit1 kopiruje vysílany bit (zluté LED blikají).
-; Pouzívat ve fazich 1+2 (kde je zasobnik). Viz TX_BYTE pro popis casovani.
+; TX_BYTE_BLINK: jako TX_BYTE, bit1 kopiruje vysilany bit (zluta LED bliká).
     MACRO TX_BYTE_BLINK
         ld   l,a
         ld   c,08H
@@ -101,10 +99,10 @@ Nstop EQU 26
         DELAYA Nb
         ld   a,l
         and  04H                    ; izoluj TX bit (bit2)
-        ld   b,a                    ; uloz
+        ld   b,a
         rrca                        ; TX bit na bit1
         or   b                      ; bit1 a bit2 oba = TX bit
-        or   PORT10_IDLE & ~06H     ; ostatni bity z klidoveho stavu
+        or   PORT10_IDLE & ~06H
         out  (PORT10),a
         rrc  l
         dec  c
@@ -112,10 +110,12 @@ Nstop EQU 26
         DELAYA Nb
         rrc  l
         rrc  l
-        ld   a,PORT10_IDLE          ; stop: yellow=off, TX=mark
+        ld   a,PORT10_IDLE
         out  (PORT10),a
         DELAYA Nstop
     ENDM
+
+    ENDIF   ; SERIAL
 
 ; ============================================================
 ; Reset vektor
@@ -134,8 +134,6 @@ reset:
         DEFS 0066H-$,0  ; vyplneni do NMI vektoru
 
 ; NMI vektor — restart celeho testu.
-; XOR A (=CTRL_ROM=0) + OUT PORT3 je bezpecne i v ROM rezimu (idempotentni).
-; V RAM rezimu (faze 2) obnovi ROM a pak skoci na reset.
         ORG  0066H
 nmi:    xor  a
         out  (PORT3),a
@@ -145,14 +143,13 @@ nmi:    xor  a
 ; Faze 0 — test STACK_BLOCK (FFC0H-FFFFH), ciste v registrech
 ;
 ; Cely kod bezi pouze v registrech — zadny PUSH, POP, CALL ani RET.
-; Pouziva se redukova sada (checkerboard + March C-); plny retest
-; pameti, na ktere "stojime", neni mozny.
-;
-; Chyba: "E0 STACKBLOCK AAAA EE GG\r\n" + HALT
-; OK:    nastavi SP=0000H (prvni push → FFFF/FFFE, uvnitr bloku)
+; Pouziva redukovanou sadu (checkerboard + March C-).
+; Chyba: [SERIAL: vypis] → blink_diag
+; OK:    nastavi SP=0000H a prejde do faze 1
 ; ============================================================
 
 phase0:
+    IFDEF SERIAL
         ld   de,MSG_BANNER
         ld   ix,phase0_p0hdr
         jp   SENDSTR_SF
@@ -160,6 +157,7 @@ phase0_p0hdr:
         ld   de,MSG_P0
         ld   ix,phase0_tests
         jp   SENDSTR_SF
+    ENDIF
 
 phase0_tests:
         ; --- P1a: checkerboard 55H/AAH dle parity adresy ---
@@ -220,7 +218,7 @@ p0_cb2_ve:
         inc  hl
         djnz p0_cb2_v
 
-        ; --- Kratky March C- (6 prvku, vzorce: 0=00H, 1=FFH) ---
+        ; --- Kratky March C- (6 prvku, 0=00H, 1=FFH) ---
 
         ; E1: (w0) vzestupne
         ld   hl,STACK_BLOCK_START
@@ -233,8 +231,8 @@ p0_m1:  ld   (hl),000H
         ld   hl,STACK_BLOCK_START
         ld   b,STACK_BLOCK_SIZE
 p0_m2:  ld   a,(hl)
-        or   a              ; or a ≡ cp 00H (1 bajt misto 2, vysledek stejny)
-        ld   c,000H         ; C = ocekavana hodnota pro p0_fail
+        or   a
+        ld   c,000H
         jp   nz,p0_fail
         ld   (hl),0FFH
         inc  hl
@@ -284,9 +282,11 @@ p0_m6:  ld   a,(hl)
         djnz p0_m6
 
         ; === Faze 0 OK: nastav zasobnik ===
+    IFDEF SERIAL
         ld   de,MSG_P0_OK
         ld   ix,phase0_ok
         jp   SENDSTR_SF
+    ENDIF
 phase0_ok:
         ld   sp,0000H       ; push → FFFF/FFFE, uvnitr overeneho bloku
         jp   phase1
@@ -296,19 +296,15 @@ phase0_ok:
 ;
 ; Vstup: HL=adresa chyby, C=ocekavana hodnota, A=ziskana hodnota
 ;
-; Problem: TX_BYTE nici A, C, L — ale prave tyto registry drzime
-; data (adresu, expected, got). Reseni: EXX pred kazdym TX volanim
-; presune HL/BC do alternativni sady (HL', BC'), kde TX_BYTE nesaha.
-; Po TX znovu EXX → zpatky do hlavni sady pro dalsi cteni.
-;
-; "Volaci konvence" bezzasobnikovych rutin:
-;   SENDSTR_SF, SENDHEX8_SF: navrat pres JP(IX)  → IX = adresa pokracovani
-;   SENDBYTE_SF:              navrat pres JP(IY)  → IY = adresa pokracovani
+; Se SERIAL: vypise chybu seriove (EXX schovava data pred TX_BYTE),
+;            pak vycita bad_bits z B'^C' a skoci do blink_diag.
+; Bez SERIAL: rovnou spocita bad_bits (A XOR C) a skoci do blink_diag.
 ; ============================================================
 
 p0_fail:
+    IFDEF SERIAL
         ld   b,a            ; uloz got do B, pak EXX: HL'=addr, B'=got, C'=exp
-        exx                 ; alternativni sada drzi data; hlavni sada volna pro TX
+        exx
 
         ld   de,MSG_P0ERR
         ld   ix,p0f_ahi
@@ -316,14 +312,14 @@ p0_fail:
 
 p0f_ahi:
         exx
-        ld   a,h            ; H' = addr high (TX neznici alternativni H')
+        ld   a,h
         exx
         ld   ix,p0f_alo
         jp   SENDHEX8_SF
 
 p0f_alo:
         exx
-        ld   a,l            ; L' = addr low (TX neznici alternativni L')
+        ld   a,l
         exx
         ld   ix,p0f_sp1
         jp   SENDHEX8_SF
@@ -335,7 +331,7 @@ p0f_sp1:
 
 p0f_exp:
         exx
-        ld   a,c            ; C' = expected
+        ld   a,c
         exx
         ld   ix,p0f_sp2
         jp   SENDHEX8_SF
@@ -347,7 +343,7 @@ p0f_sp2:
 
 p0f_got:
         exx
-        ld   a,b            ; B' = got
+        ld   a,b
         exx
         ld   ix,p0f_crlf
         jp   SENDHEX8_SF
@@ -365,19 +361,23 @@ p0f_halting:
 p0f_halt:
         exx
         ld   a,b                    ; B' = prijata hodnota
-        xor  c                      ; XOR C' (ocekavana) = chybne bity (1=chybny bit)
+        xor  c                      ; XOR C' (ocekavana) = chybne bity
         jp   blink_diag
+    ELSE
+        xor  c                      ; A (=got) XOR C (=expected) = chybne bity
+        jp   blink_diag
+    ENDIF
 
 ; ============================================================
 ; Blikaci/pipaci diagnostika chybnych bitu.
 ;
-; Vstup: A = bad_bits (bit n = 1 znamena chybny DRAM cip n).
-; Nikdy nevrati. Smycka: 8 bitu od LSB po MSB, pak 2 s pauza, dokola.
+; Vstup: A = bad_bits (bit n=1 → vadny DRAM cip n). Nikdy nevrati.
+; Smycka: 8 bitu od LSB po MSB, pak 2 s pauza, dokola.
 ;   Spravny bit (0): ton 7 + zelena LED, 0,3 s
-;   Spatny  bit (1): ton 1 + zluta LED,  0,3 s
+;   Spatny  bit (1): ton 3 + zluta LED,  0,3 s
 ;   Mezera mezi bity: 0,5 s ticho
 ;   Pauza mezi cykly: 2 s ticho
-; Pouziva D (rotujici bad_bits), E (pocitadlo), H (pauza), BC+A (delay).
+; Pouziva D (rotujici bad_bits), E (citac bitu), H (citac pauzy), BC+A (delay).
 ; ============================================================
 
 blink_diag:
@@ -387,12 +387,12 @@ blink_diag_outer:
 blink_diag_bit:
         ld   a,d
         rrca                        ; bit0 → carry, A = rotovana kopie
-        ld   d,a                    ; uloz rotovany D pro dalsi iteraci
+        ld   d,a
         jr   c,blink_diag_bad
         ld   a,BLINK_GOOD           ; spravny bit: ton 7 + zelena
         jr   blink_diag_beep
 blink_diag_bad:
-        ld   a,BLINK_BAD            ; spatny bit: ton 1 + zluta
+        ld   a,BLINK_BAD            ; spatny bit: ton 3 + zluta
 blink_diag_beep:
         out  (PORT10),a
         ld   bc,23077               ; ~0,3 s @ 2 MHz (26 T/iter)
@@ -432,13 +432,14 @@ blink_diag_d2i:
 ; zpet (JP(IX) nebo JP(IY)). Zadny PUSH/POP/RET.
 ; ============================================================
 
+    IFDEF SERIAL
+
 ; SENDBYTE_SF: posle bajt v A. Navrat pres IY (JP (IY)).
 SENDBYTE_SF:
         TX_BYTE
         jp   (iy)
 
 ; SENDSTR_SF: posle retezec ukonceny 00H na adrese v DE. Navrat pres IX.
-; Vnitrne pouziva IY jako "navrat ze SENDBYTE_SF zpet do smycky".
 SENDSTR_SF:
         ld   iy,.back
 .next:  ld   a,(de)
@@ -450,8 +451,6 @@ SENDSTR_SF:
 .done:  jp   (ix)
 
 ; SENDHEX8_SF: posle bajt v A jako 2 ASCII hex znaky. Navrat pres IX.
-; Posledni znak odesila inline TX_BYTE (misto volani), cimz setri IY.
-; Nici: A, C, L, B. Zachovava: D, E, H, IX.
 SENDHEX8_SF:
         ld   b,a            ; uloz bajt; TX zachovava B
         rrca
@@ -462,7 +461,7 @@ SENDHEX8_SF:
         add  a,'0'
         cp   '9'+1
         jr   c,.h1
-        add  a,7            ; A-F
+        add  a,7
 .h1:    ld   iy,.lo
         jp   SENDBYTE_SF
 .lo:    ld   a,b
@@ -543,63 +542,72 @@ SENDCRLF:
         pop  de
         ret
 
+    ENDIF   ; SERIAL
+
 ; ============================================================
 ; Faze 1 — test 4000H-FFBFH (HIGH_START..HIGH_END), se zasobnikem
 ;
-; Vzestupne smycky testují az do FFBFH (ne jen FEFFH): po obvyklem
-; "cp H,FFH; jr c" nasleduje "cp L,C0H; jr c" — to propusti adresy
-; FF00H-FFBFH (H=FFH, L<C0H) a zastavi az na FFC0H (zasobnikovy blok).
+; Promenne na dne zasobnikoveho bloku (FFC0H+, mimo testovany rozsah):
+;   ERR_BITS  FFC0H  1 B: bitmapa chybnych bitu (OR vsech D XOR E pri chybe)
+; IFDEF SERIAL:
+;   ERR_TOTAL FFC1H  2 B: celkovy pocet chyb vsech pruchodu (faze 1+2)
+;   ERR_PASS  FFC3H  2 B: chyby aktualniho pruchodu
+;   ERR_SHOWN FFC5H  1 B: pocet vypsanych chybovych radku (max 16/pruchod)
 ;
-; Promenne na dne zasobnikoveho bloku (FFC0H-FFC5H, mimo testovany rozsah):
-;   ERR_TOTAL  FFC0H  2 B: celkovy pocet chyb vsech pruchodu (faze 1+2)
-;   ERR_PASS   FFC2H  2 B: chyby aktualniho pruchodu
-;   ERR_SHOWN  FFC4H  1 B: pocet vypsanych chybovych radku (max 16/pruchod)
-;   ERR_BITS   FFC5H  1 B: bitmapa chybnych bitu (OR vsech D XOR E pri chybe)
-;
-; Zasobnik roste od FFFFH dolu; max hloubka 26 B → nejnizsi SP = FFE6H,
+; Zasobnik roste od FFFFH dolu; max hloubka ~26 B → nejnizsi SP cca FFE5H,
 ; coz je stale nad FFC6H (zasobnik nikdy neprepise ERR promenne).
 ; ============================================================
 
-ERR_TOTAL EQU STACK_BLOCK_START       ; FFC0H — 2 B, celkovy pocet chyb
-ERR_PASS  EQU STACK_BLOCK_START + 2   ; FFC2H — 2 B, chyby aktualniho pruchodu
-ERR_SHOWN EQU STACK_BLOCK_START + 4   ; FFC4H — 1 B, pocet vypsanych radku (max 16)
-ERR_BITS  EQU STACK_BLOCK_START + 5   ; FFC5H — 1 B, bitmapa chybnych bitu (OR vsech XOR)
+ERR_BITS  EQU STACK_BLOCK_START       ; FFC0H — 1 B, bitmapa chybnych bitu
+
+    IFDEF SERIAL
+ERR_TOTAL EQU STACK_BLOCK_START + 1   ; FFC1H — 2 B, celkovy pocet chyb
+ERR_PASS  EQU STACK_BLOCK_START + 3   ; FFC3H — 2 B, chyby aktualniho pruchodu
+ERR_SHOWN EQU STACK_BLOCK_START + 5   ; FFC5H — 1 B, pocet vypsanych radku (max 16)
+    ENDIF
 
 phase1:
         xor  a
+        ld   (ERR_BITS),a
+    IFDEF SERIAL
         ld   (ERR_TOTAL),a
         ld   (ERR_TOTAL+1),a
-        ld   (ERR_BITS),a
-
         ld   de,MSG_P1
         call SENDSTR
+    ENDIF
         call P1_TEST
 
+    IFDEF SERIAL
         ld   de,MSG_P2
         call SENDSTR
+    ENDIF
         call P2_TEST
 
+    IFDEF SERIAL
         ld   de,MSG_P3
         call SENDSTR
+    ENDIF
         call P3_TEST
 
-    IFDEF MARCH_B
+    IFDEF SERIAL
         ld   de,MSG_P4
         call SENDSTR
-        call P4_TEST
     ENDIF
+        call P4_TEST
 
-    IFDEF MOVINV
+    IFDEF SERIAL
         ld   de,MSG_P5
         call SENDSTR
-        call P5_TEST
     ENDIF
+        call P5_TEST
 
         jp   phase2
 
 ; ============================================================
 ; Pomocne rutiny pruchodu
 ; ============================================================
+
+    IFDEF SERIAL
 
 PASS_INIT:
         xor  a
@@ -620,17 +628,22 @@ PASS_DONE:
         pop  de
         ret
 
+    ELSE
+
+PASS_INIT:
+        ret
+
+PASS_DONE:
+        ret
+
+    ENDIF   ; SERIAL
+
 ; SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
-; Inkrementuje ERR_TOTAL a ERR_PASS. Tiskne radek pokud ERR_SHOWN < 16.
-; Akumuluje D XOR E do ERR_BITS (bitmapa chybnych bitu).
+; Vzdy akumuluje D XOR E do ERR_BITS.
+; Se SERIAL: take inkrementuje ERR_TOTAL/ERR_PASS a tiskne radek (max 16/pruchod).
 ; Po navratu: HL a DE zachovany.
-;
-; Proc double push/pop: na vstupu push hl/push de ulozime originaly.
-; Pak pouzivame HL pro cteni ERR promennych (HL se ztrati). Kdyz ma
-; tisknout, pop de/pop hl obnovi originaly, pak push de/push hl je
-; ulozi znovu (pro zachovani pri navratu) a HL/DE jsou zase platne
-; pro SENDHEX16 a tisk.
 SEND_ERR_LINE:
+    IFDEF SERIAL
         push hl
         push de
         ld   a,d
@@ -655,9 +668,9 @@ SEND_ERR_LINE:
         inc  a
         ld   (ERR_SHOWN),a
 
-        pop  de                     ; obnov originalni DE a HL (ztracene pri cteni ERR)
+        pop  de
         pop  hl
-        push de                     ; znovu uloz pro zachovani pri navratu
+        push de
         push hl
         ld   de,MSG_ERR
         call SENDSTR
@@ -678,6 +691,15 @@ SEND_ERR_LINE:
 .skip:  pop  de
         pop  hl
         ret
+    ELSE
+        ld   a,d
+        xor  e
+        ld   c,a
+        ld   a,(ERR_BITS)
+        or   c
+        ld   (ERR_BITS),a
+        ret
+    ENDIF
 
 ; ============================================================
 ; P1: Checkerboard — 55/AA dle parity adresy + invers
@@ -761,10 +783,6 @@ P1_TEST:
 
 ; ============================================================
 ; P2: Adresova jednoznacnost — val = H XOR L
-; Kazde dve adresy lisici se v jedinem bitu maji zarucene ruznou
-; hodnotu (XOR z nich je nenulovy). Alias (dve adresy → jedna bunka)
-; se proto projeви jako chyba pri verify.
-; Nejdrive cely zapis, pak cely verify — bez toho by alias nevysel.
 ; ============================================================
 
 P2_TEST:
@@ -805,11 +823,6 @@ P2_TEST:
 
 ; ============================================================
 ; P3: March C- (6 prvku, 0=00H, 1=FFH)
-; Rozsah: HIGH_START (4000H) az HIGH_END (FFBFH).
-; Terminace vzestupnych smycek: cp H,FFH; jr c propusti 40xx-FExx;
-; nasledne cp L,C0H; jr c propusti FF00H-FFBFh; FFC0H zastavi.
-; Terminace sestupnych smycek: po DEC HL je H >= HIGH_START>>8 (40H)
-; pokud jsme stale v rozsahu → jr nc pokracuje; H = 3FH = konec.
 ; ============================================================
 
 P3_TEST:
@@ -907,9 +920,8 @@ P3_TEST:
         call PASS_DONE
         ret
 
-    IFDEF MARCH_B
 ; ============================================================
-; P4: March B (volitelne -DMARCH_B)
+; P4: March B
 ; ============================================================
 
 P4_TEST:
@@ -1003,11 +1015,9 @@ P4_TEST:
 
         call PASS_DONE
         ret
-    ENDIF
 
-    IFDEF MOVINV
 ; ============================================================
-; P5: Moving inversions (volitelne -DMOVINV)
+; P5: Moving inversions
 ; Pro kazde P in {00H,FFH,55H,AAH}: fill(P); asc(rP,w!P); desc(r!P,wP)
 ; C = aktualni pozadi P (SEND_ERR_LINE zachovava BC)
 ; ============================================================
@@ -1074,37 +1084,17 @@ P5_TEST:
         ret
 
 P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
-    ENDIF
 
 ; ============================================================
-; Faze 2 — relokace do horni RAM, test dolni RAM (0000H-3FFFH)
-;
-; Problem: dolni RAM (0000H-3FFFH) nelze testovat, kdyz z ni bezime
-; (ROM je na 0000H-3FFFH pri MP1=0). Postup:
-;   1. LDIR zkopiruje relokacni blok (RELOC_SRC) do C000H (RELOC_DST)
-;      v jiz overene horni RAM.
-;   2. JP RELOC_DST — skocime do kopie kodu.
-;   3. p2_start hned provede OUT (PORT3),CTRL_RAM: MP1=1, ROM zmizi,
-;      dolni RAM se objevi. Od tohoto okamziku bezime jen z RAM.
-;
-; DISP/ENT je SjASMPlus direktiva: DISP RELOC_DST rici assembleru,
-; ze vsechny adresy v bloku se maji pocitat jako by kod byl na C000H
-; (tj. JP, LD HL,lbl atd. pouziji relokovanou adresu), ale fyzicky
-; se kod zapise od RELOC_SRC. ENT ukonci DISP blok.
-;
-; Relokacni blok je self-contained: vlastni verze vsech TX rutin
-; a retezcu (predpona p2_) — po odpojeni ROM nelze sahat do 0-3FFFH.
-; Zasobnik (FFC0H-FFFFH) a kod (8000H+) jsou v overene horni RAM.
-; Smycky faze 2 pouzivaji 16-bit citac BC=4000H misto H-porovnani
-; (dolni RAM zacina na 0000H, kde H-trick nefunguje).
+; Faze 2 — relokace do horni RAM, test dolni RAM (0000H-BFFFH)
 ; ============================================================
 
 phase2:
-        ld   hl,RELOC_SRC           ; zdroj: relokacni blok v ROM
-        ld   de,RELOC_DST           ; cil: C000H v overene horni RAM
+        ld   hl,RELOC_SRC
+        ld   de,RELOC_DST
         ld   bc,RELOC_END - RELOC_SRC
-        ldir                        ; zkopiruj blok
-        jp   RELOC_DST              ; skoc do kopie; od ted bezime z 8000H
+        ldir
+        jp   RELOC_DST
 
 RELOC_SRC:
         DISP RELOC_DST
@@ -1113,32 +1103,39 @@ p2_start:
         ld   a,CTRL_RAM
         out  (PORT3),a              ; MP1=1: ROM odpojena, dolni RAM aktivni
 
-        call p2_install_nmi         ; NMI handler do 0066H (test ho prepise, obnovi se v PASS_DONE)
+        call p2_install_nmi
 
+    IFDEF SERIAL
         ld   de,p2_MSG_P1
         call p2_SENDSTR
+    ENDIF
         call p2_P1_TEST
 
+    IFDEF SERIAL
         ld   de,p2_MSG_P2
         call p2_SENDSTR
+    ENDIF
         call p2_P2_TEST
 
+    IFDEF SERIAL
         ld   de,p2_MSG_P3
         call p2_SENDSTR
+    ENDIF
         call p2_P3_TEST
 
-    IFDEF MARCH_B
+    IFDEF SERIAL
         ld   de,p2_MSG_P4
         call p2_SENDSTR
-        call p2_P4_TEST
     ENDIF
+        call p2_P4_TEST
 
-    IFDEF MOVINV
+    IFDEF SERIAL
         ld   de,p2_MSG_P5
         call p2_SENDSTR
-        call p2_P5_TEST
     ENDIF
+        call p2_P5_TEST
 
+    IFDEF SERIAL
         ld   de,p2_MSG_DONE
         call p2_SENDSTR
         ld   hl,(ERR_TOTAL)
@@ -1146,21 +1143,23 @@ p2_start:
         call p2_SENDCRLF
         ld   de,p2_MSG_HALT
         call p2_SENDSTR
-        ; HL = ERR_TOTAL (zachovano od ld hl,(ERR_TOTAL) vyse)
-        ; zelena = vzdy on (bit0=0), zluta = on jen pri chybe (bit1=0)
+        ; LED: zelena vzdy, zluta jen pri chybe
         ld   a,h
         or   l
         ld   a,0CH              ; zelena=on, zluta=on (chyba)
         jr   nz,p2_halt
         or   02H                ; bez chyby: bit1=1 → zluta=off (0x0E)
 p2_halt:
-        out  (PORT10),a             ; LED stav (kratkodobe — blink_diag hned prebere)
+        out  (PORT10),a
+    ELSE
+p2_halt:
+    ENDIF
         ld   a,CTRL_ROM
         out  (PORT3),a              ; MP1=0: ROM zpet na 0000H-3FFFH
         ld   a,(ERR_BITS)
         jp   blink_diag             ; ROM rutina; nikdy nevrati
 
-; --- P1 (low 0000-3FFF) ---
+; --- P1 (low 0000-BFFF) ---
 
 p2_P1_TEST:
         call p2_PASS_INIT
@@ -1359,8 +1358,7 @@ p2_P3_TEST:
         call p2_PASS_DONE
         ret
 
-    IFDEF MARCH_B
-; --- P4 March B (low, volitelne) ---
+; --- P4 March B (low) ---
 
 p2_P4_TEST:
         call p2_PASS_INIT
@@ -1454,10 +1452,8 @@ p2_P4_TEST:
 
         call p2_PASS_DONE
         ret
-    ENDIF
 
-    IFDEF MOVINV
-; --- P5 Moving inversions (low, volitelne) ---
+; --- P5 Moving inversions (low) ---
 
 p2_P5_TEST:
         call p2_PASS_INIT
@@ -1468,7 +1464,7 @@ p2_P5_TEST:
 .bg:    push bc
         push hl
         ld   a,(hl)
-        ld   d,a                    ; D = vzor pozadi (TX_BYTE zachovava D)
+        ld   d,a                    ; D = vzor pozadi
 
         ld   hl,LOW_START           ; fill P
         ld   bc,0C000H
@@ -1482,13 +1478,13 @@ p2_P5_TEST:
         ld   hl,LOW_START           ; asc(rP, w!P)
         ld   bc,0C000H
 .fwd:   ld   a,(hl)
-        cp   d                      ; porovnej s vzorem D
+        cp   d
         jr   z,.fwdok
-        ld   e,a                    ; E = nactena; D = ocekavana (vzor)
+        ld   e,a
         call p2_SEND_ERR_LINE       ; zachovava DE → D zustava = vzor
 .fwdok: ld   a,d
         cpl
-        ld   (hl),a                 ; zapis inverzi vzoru
+        ld   (hl),a
         inc  hl
         dec  bc
         ld   a,b
@@ -1500,7 +1496,7 @@ p2_P5_TEST:
 .bwd:   ld   a,d
         cpl
         ld   e,a                    ; E = ocekavana = CPL(vzor)
-        ld   a,(hl)                 ; A = nactena
+        ld   a,(hl)
         cp   e
         jr   z,.bwdok
         push de                     ; zachovej D=vzor
@@ -1508,7 +1504,7 @@ p2_P5_TEST:
         ld   e,a                    ; E = nactena
         call p2_SEND_ERR_LINE
         pop  de                     ; obnov D=vzor
-.bwdok: ld   (hl),d                 ; zapis vzor
+.bwdok: ld   (hl),d
         dec  hl
         dec  bc
         ld   a,b
@@ -1524,9 +1520,10 @@ p2_P5_TEST:
         ret
 
 p2_P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
-    ENDIF
 
-; --- Pomocne rutiny (self-contained) ---
+; --- Pomocne rutiny (self-contained v reloc bloku) ---
+
+    IFDEF SERIAL
 
 p2_PASS_INIT:
         xor  a
@@ -1545,8 +1542,19 @@ p2_PASS_DONE:
         call p2_SENDCRLF
         pop  hl
         pop  de
-        call p2_install_nmi         ; obnov NMI handler po pruchodu (test ho prepsala)
+        call p2_install_nmi
         ret
+
+    ELSE
+
+p2_PASS_INIT:
+        ret
+
+p2_PASS_DONE:
+        call p2_install_nmi
+        ret
+
+    ENDIF   ; SERIAL
 
 ; Nainstaluje NMI handler do RAM na adresu 0066H.
 ; Handler: XOR A / OUT (PORT3),A / JP 0000H (6 bajtu).
@@ -1572,7 +1580,10 @@ p2_NMI_CODE:
         DB   0C3H, 00H, 00H     ; JP 0000H
 p2_NMI_CODE_END:
 
+; p2_SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
+; Vzdy akumuluje D XOR E do ERR_BITS. Se SERIAL: tiskne radek.
 p2_SEND_ERR_LINE:
+    IFDEF SERIAL
         push hl
         push de
         ld   a,d
@@ -1620,6 +1631,17 @@ p2_SEND_ERR_LINE:
 .skip:  pop  de
         pop  hl
         ret
+    ELSE
+        ld   a,d
+        xor  e
+        ld   c,a
+        ld   a,(ERR_BITS)
+        or   c
+        ld   (ERR_BITS),a
+        ret
+    ENDIF
+
+    IFDEF SERIAL
 
 p2_SENDBYTE:
         push hl
@@ -1683,7 +1705,7 @@ p2_SENDCRLF:
         pop  de
         ret
 
-; --- Retezce (v reloc bloku na 8000H+) ---
+; --- Retezce (v reloc bloku) ---
 
 p2_MSG_CRLF:    DB 13,10,0
 p2_MSG_ERR:     DB "E ",0
@@ -1693,20 +1715,19 @@ p2_MSG_HALT:    DB "Halting.",13,10,0
 p2_MSG_P1:      DB "P1 Checkerboard 0000-BFFF",13,10,0
 p2_MSG_P2:      DB "P2 Adresa 0000-BFFF",13,10,0
 p2_MSG_P3:      DB "P3 March-C 0000-BFFF",13,10,0
-    IFDEF MARCH_B
 p2_MSG_P4:      DB "P4 March-B 0000-BFFF",13,10,0
-    ENDIF
-    IFDEF MOVINV
 p2_MSG_P5:      DB "P5 MovInv 0000-BFFF",13,10,0
-    ENDIF
+
+    ENDIF   ; SERIAL
 
         ENT
 RELOC_END:
 
 ; ============================================================
-; Zpravy
+; Zpravy (faze 0 a 1) — jen pro SERIAL
 ; ============================================================
 
+    IFDEF SERIAL
 MSG_BANNER: DB "Memory test v 1.0",13,10,0
 MSG_P0:     DB "P0 Stack FFC0-FFFF",13,10,0
 MSG_P0_OK:  DB "OK",13,10,0
@@ -1718,9 +1739,6 @@ MSG_ERRORS: DB "errors=",0
 MSG_P1:     DB "P1 Checkerboard 4000-FFBF",13,10,0
 MSG_P2:     DB "P2 Adresa 4000-FFBF",13,10,0
 MSG_P3:     DB "P3 March-C 4000-FFBF",13,10,0
-    IFDEF MARCH_B
 MSG_P4:     DB "P4 March-B 4000-FFBF",13,10,0
-    ENDIF
-    IFDEF MOVINV
 MSG_P5:     DB "P5 MovInv 4000-FFBF",13,10,0
     ENDIF

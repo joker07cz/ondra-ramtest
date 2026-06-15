@@ -9,8 +9,7 @@ if not exist %OUTDIR% mkdir %OUTDIR%
 
 set DEFINES=
 for %%A in (%*) do (
-    if "%%A"=="MARCH_B"  set DEFINES=!DEFINES! --define MARCH_B
-    if "%%A"=="MOVINV"   set DEFINES=!DEFINES! --define MOVINV
+    if "%%A"=="SERIAL"  set DEFINES=!DEFINES! --define SERIAL
 )
 
 %SJASMPLUS% %DEFINES% --lst=%OUTDIR%\ramtest.lst --raw=%OUTDIR%\ramtest.bin %SRC%

@@ -1,12 +1,13 @@
 # Ondra RAM Test
 
-Standalone ROM program pro diagnostiku celých 64 kB RAM počítače **Tesla Ondra SPO 186**. Běží čistě z ROM, výsledky hlásí po sériové lince. Napsán v assembleru Z80 pro assembler **SjASMPlus**.
+Standalone ROM program pro diagnostiku celých 64 kB RAM počítače **Tesla Ondra SPO 186**. Běží čistě z ROM, výsledek indikuje zvukově a LED (bez nutnosti sériového připojení). Sériový výstup je volitelný. Napsán v assembleru Z80 pro assembler **SjASMPlus**.
 
-## Hardware
+## Základní informace
 
 - **CPU:** Z80 @ 2 MHz
 - **RAM:** 64 kB DRAM
-- **Sériový výstup:** 9600 Bd, 8N2, pin 20 (síť OUT) + pin 5 (GND) konektoru X1, TTL úroveň
+- **Indikace výsledku:** zvukový tón + LED (zelená = OK, žlutá = chyba); každý ze 8 bitů odblinkuje zvlášť — přímo identifikuje vadný DRAM čip
+- **Sériový výstup** *(volitelné, `--define SERIAL`)*: 9600 Bd, 8N2, pin 20 (síť OUT) + pin 5 (GND) konektoru X1, TTL úroveň — zobrazuje podrobný průběh testu, adresy a hodnoty chybných buněk a souhrnný počet chyb
 - **Během testu:** VEN=0 (obrazovka zhasnuta, žádné DMA), přerušení zakázána
 
 ## Jak funguje
@@ -16,10 +17,10 @@ Test probíhá ve třech fázích, aby nikdy nepoužíval neověřenou RAM:
 ### Fáze 0 — bootstrap bez zásobníku
 Vstup na `0000H` po resetu. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
 
-Otestuje blok `FFC0–FFFF` (64 B) redukovanou sadou (checkerboard + March C−). Při chybě: sériový výpis + vstup do `blink_diag` (nekonečná zvukově-LED diagnostika chybných bitů). Při úspěchu: nastaví zásobník a přejde do fáze 1.
+Otestuje blok `FFC0–FFFF` (64 B) redukovanou sadou (checkerboard + March C−). Při chybě: vstup do `blink_diag` (se SERIAL navíc výpis na sériovou linku). Při úspěchu: nastaví zásobník a přejde do fáze 1.
 
 ### Fáze 1 — horní RAM
-Otestuje `4000–FFBF` průchody P1–P3 (volitelně P4/P5). Chyby hlásí průběžně po sériové lince. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje.
+Otestuje `4000–FFBF` průchody P1–P5. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje. Se SERIAL: chyby hlásí průběžně na sériovou linku.
 
 ### Fáze 2 — dolní RAM
 Zkopíruje testovací kód do ověřené horní RAM (`C000H`), přeskočí tam a odpojí ROM (`MP1=1`). Otestuje `0000–BFFF` stejnými průchody. Kód i zásobník zůstávají v horní RAM, mimo testovaný rozsah.
@@ -27,11 +28,11 @@ Zkopíruje testovací kód do ověřené horní RAM (`C000H`), přeskočí tam a
 Rozsah `0000–BFFF` je záměrně velký: P2 (adresová jednoznačnost) tak odhalí i aliasování **mezi** dolní a horní RAM — např. adresová linka A14 zaseklá na 1 by způsobila, že `0000–3FFF` i `4000–7FFF` míří na stejné fyzické buňky. S kratším rozsahem by se tato chyba přehlédla.
 
 ### Fáze 3 — závěr
-Souhrnná zpráva `DONE errors_total=XXXX` + `Halting.` + vstup do `blink_diag`. Bez chyb: nekonečně bliká zelenou LED s vysokým tónem (8× — jeden blik na bit). S chybami: vadné bity blikají žlutě s nižším tónem.
+Vstup do `blink_diag`: bez chyb bliká zelenou LED s vysokým tónem, s chybami vadné bity blikají žlutě s nižším tónem — vše 8× za cyklus, opakuje se donekonečna. Se SERIAL: před vstupem do `blink_diag` vypíše souhrn `DONE errors_total=XXXX` + `Halting.`
 
-## Zvukově-LED diagnostika (blink_diag)
+## Zvukově-LED diagnostika (blink_diag) — primární výstup
 
-Bez nutnosti sériového připojení — indikuje, **který DRAM čip (bit) selhal**.
+Funguje vždy, bez sériového připojení — indikuje, **který DRAM čip (bit) selhal**.
 
 Po dokončení všech testů (nebo při chybě ve fázi 0) vstoupí program do nekonečné smyčky `blink_diag`. Zobrazí všech 8 bitů postupně od nejnižšího:
 
@@ -42,7 +43,7 @@ Po dokončení všech testů (nebo při chybě ve fázi 0) vstoupí program do n
 
 Mezi bity je 0,5 s pauza, po odblinkování všech 8 bitů následuje 2 s přestávka, pak cyklus znovu. Každý bit odpovídá jednomu fyzickému DRAM čipu.
 
-Rutina `blink_diag` je uložena v ROM (od adresy `019FH`) a nevyužívá zásobník — funguje tedy i při chybě zásobníkového bloku (fáze 0).
+Rutina `blink_diag` je uložena v ROM (od adresy `0125H`) a nevyužívá zásobník — funguje tedy i při chybě zásobníkového bloku (fáze 0).
 
 ## NMI restart
 
@@ -59,8 +60,8 @@ Stisk NMI kdykoliv restartuje celý test od začátku.
 | P1 | Checkerboard | O(n) | Stuck-at bity, coupling uvnitř bajtu |
 | P2 | Adresová jednoznačnost | O(n) | Vadné adresové linky, zrcadlení paměti |
 | P3 | March C− | O(10n) | Stuck-at, transition faults, nelinkované coupling faults |
-| P4 | March B *(volitelné)* | O(11n) | Navíc linkované coupling faults |
-| P5 | Moving inversions *(volitelné)* | O(8n) | Coupling závislý na datovém pozadí |
+| P4 | March B | O(11n) | Navíc linkované coupling faults |
+| P5 | Moving inversions | O(8n) | Coupling závislý na datovém pozadí |
 
 ### P1 — Checkerboard (šachovnice)
 
@@ -89,7 +90,7 @@ Standardní průmyslový paměťový test. Prochází celý rozsah šestkrát, s
 
 Střídání směrů průchodu (vzestupný / sestupný) je záměrné — coupling faults se mohou projevit jen v jednom směru. Chytá stuck-at, transition faults (buňka se špatně přepíná 0→1 nebo 1→0) a nelinkované coupling faults (zápis do buňky A přepíše buňku B bez ohledu na stav B).
 
-### P4 — March B *(volitelné, `-DMARCH_B`)*
+### P4 — March B
 
 Silnější varianta March testu s 11 průchody. Přidává vícenásobné čtení a zápis v rámci jednoho prvku:
 
@@ -103,7 +104,7 @@ Silnější varianta March testu s 11 průchody. Přidává vícenásobné čten
 
 Oproti March C− navíc chytá **linkované coupling faults** — buňka B se pokazí jen tehdy, když buňka A obsahuje konkrétní hodnotu a zároveň B je v konkrétním stavu. Cena: přibližně o 10 % delší doba běhu.
 
-### P5 — Moving inversions *(volitelné, `-DMOVINV`)*
+### P5 — Moving inversions
 
 Pro každé ze čtyř pozadí `P ∈ {00H, FFH, 55H, AAH}`:
 
@@ -115,7 +116,7 @@ Pro každé ze čtyř pozadí `P ∈ {00H, FFH, 55H, AAH}`:
 
 > **Retenční test není zařazen** — Z80 obnovuje DRAM registrem `R` při každé instrukci (včetně `HALT`), refresh tedy nelze softwarově zastavit.
 
-## Sériový výstup
+## Sériový výstup *(volitelné, `build.bat SERIAL`)*
 
 Formát je strojově parsovatelný:
 
@@ -151,23 +152,21 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 
 | Stav | Zelená | Žlutá |
 |------|--------|-------|
-| Normální provoz / mezi bajty | zhasnuta | zhasnuta |
-| Vysílání po sériové lince | zhasnuta | bliká (kopíruje TX bit) |
 | blink_diag — správný bit | bliká | zhasnuta |
 | blink_diag — chybný bit | zhasnuta | bliká |
+| Normální provoz / mezi bajty | zhasnuta | zhasnuta |
+| Vysílání po sériové lince *(jen SERIAL)* | zhasnuta | bliká (kopíruje TX bit) |
 
 ## Build
 
 Potřebuješ [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
 
 ```bat
-build.bat              ; základní build (P1+P2+P3)
-build.bat MARCH_B      ; přidá P4 March B
-build.bat MOVINV       ; přidá P5 Moving inversions
-build.bat MARCH_B MOVINV
+build.bat              ; blink-only (P1–P5, bez sériového výstupu) → ~1552 B, vejde se do 2716
+build.bat SERIAL       ; s plným sériovým výstupem                 → ~2736 B, vyžaduje 2764
 ```
 
-Výstup: `build/ramtest.bin` — surový ROM image. Cílová patice: **2764** (8 kB); základní build se vejde i do 2716, ale nedoporučuje se (blink_diag nevejde).
+Výstup: `build/ramtest.bin` — surový ROM image. Testy P1–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`.
 
 ## Parametry
 
@@ -175,8 +174,8 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 
 | Konstanta | Default | Popis |
 |-----------|---------|-------|
-| `STACK_BLOCK_START` | `FFC0H` | Začátek ověřovacího bloku; ERR proměnné jsou na FFC0H-FFC5H (dno bloku) |
-| `STACK_BLOCK_SIZE` | 64 | Velikost bloku v bajtech (min. 34 B: 26 zásobník + 6 ERR vars + 2 rezerva) |
+| `STACK_BLOCK_START` | `FFC0H` | Začátek ověřovacího bloku; `ERR_BITS` na FFC0H (vždy), `ERR_TOTAL/PASS/SHOWN` na FFC1H–FFC5H (jen SERIAL) |
+| `STACK_BLOCK_SIZE` | 64 | Velikost bloku v bajtech (min. 28 B bez SERIAL: 26 zásobník + 1 ERR_BITS + 1 rezerva; min. 34 B se SERIAL: +6 ERR vars) |
 | `RELOC_DST` | `C000H` | Cíl relokace kódu fáze 2 |
 | `HIGH_START` / `HIGH_END` | `4000H` / `FFBFH` | Rozsah fáze 1 (FFC0H-FFFFH je zásobníkový blok, mimo test) |
 | `LOW_START` / `LOW_END` | `0000H` / `BFFFH` | Rozsah fáze 2 (záměrně překrývá spodek fáze 1 kvůli detekci cross-range aliasů) |
