@@ -31,6 +31,12 @@ STACK_BLOCK_START EQU 0FFC0H
 STACK_BLOCK_SIZE  EQU 64
 STACK_BLOCK_END   EQU STACK_BLOCK_START + STACK_BLOCK_SIZE - 1
 
+; Faze 0 testuje nejen zasobnikovy blok (FFC0-FFFF), ale i jeho fyzicke
+; sousedy, aby fyzicky checkerboard mel spravny vzor i v okoli. Sousedi
+; zasobniku v DRAM matici: col-1 = FBC0-FBFF (-0x400). Souvisly rozsah
+; FBC0-FFFF (= 0x440 = 1088 B) pokryje zasobnik i vsechny jeho sousedy.
+P0_START EQU 0FBC0H     ; FBC0H .. FFFFH (konec = 0FFFFH)
+
 RELOC_DST  EQU 0C000H
 HIGH_START EQU 04000H
 HIGH_END   EQU 0FFBFH   ; horni hranice faze 1 (FFC0-FFFF = zasobnikovy blok)
@@ -159,10 +165,14 @@ nmi:    xor  a
         jp   0000H
 
 ; ============================================================
-; Faze 0 — test STACK_BLOCK (FFC0H-FFFFH), ciste v registrech
+; Faze 0 — test FBC0H-FFFFH (zasobnikovy blok + fyzicti sousede), v registrech
 ;
 ; Cely kod bezi pouze v registrech — zadny PUSH, POP, CALL ani RET.
-; Pouziva redukovanou sadu (checkerboard + March C-).
+; Pouziva redukovanou sadu: fyzicky checkerboard (A5^A10) + March C-.
+; Rozsah FBC0-FFFF (1088 B) zajisti, ze i fyzicti sousede zasobniku maji
+; spravny vzor (jinak by checkerboard u okraje bloku coupling neodhalil).
+; Smycky pres >256 B: vzestupne pres preteceni HL na 0000H, sestupne pres
+; 16bit citac v DE (C zustava pro p0_fail, makro CHECKER_PATTERN nici jen A).
 ; Chyba: [SERIAL: vypis] → blink_diag
 ; OK:    nastavi SP=0000H a prejde do faze 1
 ; ============================================================
@@ -179,126 +189,124 @@ phase0_p0hdr:
     ENDIF
 
 phase0_tests:
-        ; --- P1a: checkerboard 55H/AAH dle parity adresy ---
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ; --- Fyzicky checkerboard A5^A10 (00H/FFH) ---
+        ld   hl,P0_START
 p0_cb1_w:
-        ld   a,l
-        and  01H
-        ld   a,055H
-        jr   z,p0_cb1_we
-        ld   a,0AAH
-p0_cb1_we:
+        CHECKER_PATTERN
         ld   (hl),a
         inc  hl
-        djnz p0_cb1_w
+        ld   a,h
+        or   l
+        jr   nz,p0_cb1_w        ; az HL pretece na 0000H (za FFFFH)
 
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_cb1_v:
-        ld   a,l
-        and  01H
-        ld   c,055H
-        jr   z,p0_cb1_ve
-        ld   c,0AAH
-p0_cb1_ve:
+        CHECKER_PATTERN
+        ld   c,a                ; C = ocekavana hodnota
         ld   a,(hl)
         cp   c
         jp   nz,p0_fail
         inc  hl
-        djnz p0_cb1_v
+        ld   a,h
+        or   l
+        jr   nz,p0_cb1_v
 
-        ; --- P1b: checkerboard AAH/55H (invers) ---
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ; --- Invertovany checkerboard ---
+        ld   hl,P0_START
 p0_cb2_w:
-        ld   a,l
-        and  01H
-        ld   a,0AAH
-        jr   z,p0_cb2_we
-        ld   a,055H
-p0_cb2_we:
+        CHECKER_PATTERN
+        cpl
         ld   (hl),a
         inc  hl
-        djnz p0_cb2_w
+        ld   a,h
+        or   l
+        jr   nz,p0_cb2_w
 
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_cb2_v:
-        ld   a,l
-        and  01H
-        ld   c,0AAH
-        jr   z,p0_cb2_ve
-        ld   c,055H
-p0_cb2_ve:
+        CHECKER_PATTERN
+        cpl
+        ld   c,a
         ld   a,(hl)
         cp   c
         jp   nz,p0_fail
         inc  hl
-        djnz p0_cb2_v
+        ld   a,h
+        or   l
+        jr   nz,p0_cb2_v
 
         ; --- Kratky March C- (6 prvku, 0=00H, 1=FFH) ---
 
         ; E1: (w0) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m1:  ld   (hl),000H
         inc  hl
-        djnz p0_m1
+        ld   a,h
+        or   l
+        jr   nz,p0_m1
 
         ; E2: (r0,w1) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m2:  ld   a,(hl)
         or   a
         ld   c,000H
         jp   nz,p0_fail
         ld   (hl),0FFH
         inc  hl
-        djnz p0_m2
+        ld   a,h
+        or   l
+        jr   nz,p0_m2
 
         ; E3: (r1,w0) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m3:  ld   a,(hl)
         cp   0FFH
         ld   c,0FFH
         jp   nz,p0_fail
         ld   (hl),000H
         inc  hl
-        djnz p0_m3
+        ld   a,h
+        or   l
+        jr   nz,p0_m3
 
-        ; E4: (r0,w1) sestupne
-        ld   hl,STACK_BLOCK_END
-        ld   b,STACK_BLOCK_SIZE
+        ; E4: (r0,w1) sestupne — citac v DE (HL klesa od FFFFH)
+        ld   hl,0FFFFH
+        ld   de,0FFFFH - P0_START + 1
 p0_m4:  ld   a,(hl)
         or   a
         ld   c,000H
         jp   nz,p0_fail
         ld   (hl),0FFH
         dec  hl
-        djnz p0_m4
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,p0_m4
 
         ; E5: (r1,w0) sestupne
-        ld   hl,STACK_BLOCK_END
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,0FFFFH
+        ld   de,0FFFFH - P0_START + 1
 p0_m5:  ld   a,(hl)
         cp   0FFH
         ld   c,0FFH
         jp   nz,p0_fail
         ld   (hl),000H
         dec  hl
-        djnz p0_m5
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,p0_m5
 
         ; E6: (r0) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m6:  ld   a,(hl)
         or   a
         ld   c,000H
         jp   nz,p0_fail
         inc  hl
-        djnz p0_m6
+        ld   a,h
+        or   l
+        jr   nz,p0_m6
 
         ; === Faze 0 OK: nastav zasobnik ===
     IFDEF SERIAL

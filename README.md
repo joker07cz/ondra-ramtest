@@ -17,7 +17,7 @@ Test probíhá ve třech fázích, aby nikdy nepoužíval neověřenou RAM:
 ### Fáze 0 — bootstrap bez zásobníku
 Vstup na `0000H` po resetu. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
 
-Otestuje blok `FFC0–FFFF` (64 B) redukovanou sadou (checkerboard + March C−). Při chybě: vstup do `blink_diag` (se SERIAL navíc výpis na sériovou linku). Při úspěchu: nastaví zásobník a přejde do fáze 1.
+Otestuje rozsah `FBC0–FFFF` (1088 B) redukovanou sadou (fyzický checkerboard `A5⊕A10` + March C−). Testuje se nejen budoucí zásobníkový blok `FFC0–FFFF`, ale i jeho **fyzičtí sousedé** v DRAM matici (`FBC0–FFBF`, hlavně col−1 = −`0x400`) — aby měl checkerboard správný vzor i v okolí bloku a odhalil coupling u jeho okraje. Při chybě: vstup do `blink_diag` (se SERIAL navíc výpis na sériovou linku). Při úspěchu: nastaví zásobník a přejde do fáze 1.
 
 ### Fáze 1 — horní RAM
 Otestuje `4000–FFBF` průchody P1–P5. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje. Se SERIAL: chyby hlásí průběžně na sériovou linku.
@@ -176,6 +176,7 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 |-----------|---------|-------|
 | `STACK_BLOCK_START` | `FFC0H` | Začátek ověřovacího bloku; `ERR_BITS` na FFC0H (vždy), `ERR_TOTAL/PASS/SHOWN` na FFC1H–FFC5H (jen SERIAL) |
 | `STACK_BLOCK_SIZE` | 64 | Velikost bloku v bajtech (min. 28 B bez SERIAL: 26 zásobník + 1 ERR_BITS + 1 rezerva; min. 34 B se SERIAL: +6 ERR vars) |
+| `P0_START` | `FBC0H` | Začátek rozsahu fáze 0 (`FBC0H–FFFFH` = zásobníkový blok + jeho fyzičtí sousedé) |
 | `RELOC_DST` | `C000H` | Cíl relokace kódu fáze 2 |
 | `HIGH_START` / `HIGH_END` | `4000H` / `FFBFH` | Rozsah fáze 1 (FFC0H-FFFFH je zásobníkový blok, mimo test) |
 | `LOW_START` / `LOW_END` | `0000H` / `BFFFH` | Rozsah fáze 2 (záměrně překrývá spodek fáze 1 kvůli detekci cross-range aliasů) |
@@ -190,16 +191,16 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 
 Implementováno: P1 nyní zapisuje `00H`/`FFH` podle fyzické parity `A5 ⊕ A10` (makro `CHECKER_PATTERN` v `src/ramtest.asm`). Popis viz sekce [P1 výše](#p1--fyzický-checkerboard-šachovnice). Ověřeno v emulátoru — vzor v paměti odpovídá (32B bloky, 1 kB inverze), kompletní test projde bez falešných chyb.
 
-### TODO-2: P0 — rozšíření testované oblasti pro fyzický checkerboard
+### ~~TODO-2: P0 — rozšíření testované oblasti pro fyzický checkerboard~~ ✅ HOTOVO
 
-Stávající P0 testuje pouze `FFC0H–FFFFH` (64 B — budoucí zásobník). Při fyzickém checkerboardu je ale nutné, aby i **fyzičtí sousedé** testovaných buněk měli správný vzor — jinak coupling faults z okolí zásobníku P0 neodhalí.
+Implementováno: P0 nyní testuje `FBC0H–FFFFH` (1088 B) fyzickým checkerboardem (`CHECKER_PATTERN`) + March C−, vše bezzásobníkově (vzestupné smyčky přes přetečení HL na `0000H`, sestupné přes 16bit čítač v `DE`). Konstanta `P0_START = FBC0H`.
 
-Fyzická geometrie stackového bloku (A14=A15=1 pro celý blok):
+Proč právě tento rozsah — fyzická geometrie stackového bloku (A14=A15=1 pro celý blok):
 - Všechny buňky `FFC0H–FFFFH` leží na fyzickém okraji sloupcové dimenze (sloupec 511 = max z 512) → **žádný col+1 soused neexistuje**.
 - **Col-1 sousedé** (−`0x400`): vždy v `FBC0H–FBFFH` (64 B, 1 kB níže).
 - **Řádkoví sousedé** (±1 řádek DRAM): většinou uvnitř stackového bloku, část v `FF80H–FFBFH` (64 B těsně pod stackem).
 
-Minimální oblast pro P0: **`FBC0H–FFFFH`** (= 0x440 = 1088 B souvislý blok). Pokryje zásobník i všechny jeho fyzické sousedy. Stále běží čistě z ROM v registrech (O(n), žádný stack). Část `FBC0H–FFBFH` P1 následně přepíše — nevadí.
+`FBC0H–FFFFH` (= 0x440 = 1088 B souvislý blok) pokryje zásobník i všechny jeho fyzické sousedy. Část `FBC0H–FFBFH` P1 následně přepíše — nevadí. Ověřeno v emulátoru: vzor v paměti sedí (`FBC0–FBDF`=00/`FBE0–FBFF`=FF, `FFC0–FFDF`=FF/`FFE0–FFFF`=00), kompletní test bez falešných chyb.
 
 ### TODO-3: P5 — přidat fyzický checkerboard jako páté pozadí
 
