@@ -61,7 +61,7 @@ Stisk NMI kdykoliv restartuje celý test od začátku.
 | P2 | Adresová jednoznačnost | O(n) | Vadné adresové linky, zrcadlení paměti |
 | P3 | March C− | O(10n) | Stuck-at, transition faults, nelinkované coupling faults |
 | P4 | March B | O(11n) | Navíc linkované coupling faults |
-| P5 | Moving inversions | O(8n) | Coupling závislý na datovém pozadí |
+| P5 | Moving inversions (5 pozadí vč. A5⊕A10) | O(10n) | Coupling závislý na datovém pozadí, vč. fyzické šachovnice |
 
 ### P1 — Fyzický checkerboard (šachovnice)
 
@@ -106,13 +106,13 @@ Oproti March C− navíc chytá **linkované coupling faults** — buňka B se p
 
 ### P5 — Moving inversions
 
-Pro každé ze čtyř pozadí `P ∈ {00H, FFH, 55H, AAH}`:
+Pro každé z pěti pozadí `P ∈ {00H, FFH, 55H, AAH, A5⊕A10}`:
 
 1. Naplní celý rozsah hodnotou `P` vzestupně
 2. Projde vzestupně — čte `P`, zapíše `¬P`
 3. Projde sestupně — čte `¬P`, zapíše `P`
 
-Čtyři různá pozadí odhalí coupling faults závislé na konkrétním datovém vzoru (data-background sensitive faults), které March testy s pouhými `00H`/`FFH` mohou minout. Nejdůkladnější test — trvá nejdéle.
+Různá pozadí odhalí coupling faults závislé na konkrétním datovém vzoru (data-background sensitive faults), které March testy s pouhými `00H`/`FFH` mohou minout. Páté pozadí je **fyzická šachovnice `A5⊕A10`** (stejný vzor jako [P1](#p1--fyzický-checkerboard-šachovnice), makro `CHECKER_PATTERN`) — pro fyzicky sousední buňky nejhorší případ, protože každá má opačné datové pozadí. Nejdůkladnější test — trvá nejdéle.
 
 > **Retenční test zatím není zařazen, ale šel by doplnit.** Refresh nejde softwarově *zastavit* — registr `R` procesoru obnovuje DRAM při každém M1 cyklu (i během `HALT`). Jde ho ale *přesměrovat*: smyčka `ld r,a` drží `R` na nule, takže se obnovuje jen pár řádků a zbytek po >2 ms ztratí obsah — z toho lze postavit retenční průchod (P6). Čip К565РУ5Г je 128cyklový/2 ms, takže 7bitový refresh registrem `R` jinak plně stačí. Podrobně v [docs/dram_fault_models.md](docs/dram_fault_models.md).
 
@@ -185,7 +185,9 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 
 Časování je kalibrováno na **2 MHz, VEN=0** (9615 Bd, odchylka −0,5 %). Při rozsypaných datech na terminálu je třeba prohodit `PORT10_IDLE` a `PORT10_IDLE & ~04H` v makrech — polarita TX závisí na zapojení level-shifteru.
 
-## TODO — plánovaná vylepšení
+## Změny / vylepšení
+
+Vylepšení odvozená z analýzy fyzické topologie DRAM ([docs/dram_fault_models.md](docs/dram_fault_models.md)). Všechna tři hotová; zbývá ještě možný retenční průchod P6 (R-starvation, viz poznámka u [P5](#p5--moving-inversions)).
 
 ### ~~TODO-1: P1 — fyzický checkerboard místo A0-parity~~ ✅ HOTOVO
 
@@ -202,8 +204,8 @@ Proč právě tento rozsah — fyzická geometrie stackového bloku (A14=A15=1 p
 
 `FBC0H–FFFFH` (= 0x440 = 1088 B souvislý blok) pokryje zásobník i všechny jeho fyzické sousedy. Část `FBC0H–FFBFH` P1 následně přepíše — nevadí. Ověřeno v emulátoru: vzor v paměti sedí (`FBC0–FBDF`=00/`FBE0–FBFF`=FF, `FFC0–FFDF`=FF/`FFE0–FFFF`=00), kompletní test bez falešných chyb.
 
-### TODO-3: P5 — přidat fyzický checkerboard jako páté pozadí
+### ~~TODO-3: P5 — přidat fyzický checkerboard jako páté pozadí~~ ✅ HOTOVO
 
-Stávající P5 používá čtyři pozadí: `00H`, `FFH`, `55H`, `AAH`. Pozadí `55H`/`AAH` alternují podle A0 (= řádkový bit AM2, váha 4) — **nevytváří fyzickou šachovnici** v matrici DRAM, takže data-background sensitive coupling faults mezi fyzicky sousedními buňkami nemusejí být odhaleny.
+Implementováno: P5 má páté pozadí `A5⊕A10` (fyzická šachovnice, makro `CHECKER_PATTERN`) jako samostatný 5. průchod v obou fázích. Předchozí pozadí `55H`/`AAH` alternují podle A0 (= řádkový bit AM2, váha 4), takže fyzickou šachovnici nevytvářejí; nové pozadí dá každé fyzicky sousední buňce opačné datové pozadí — nejhorší případ pro data-background sensitive coupling faults. Složitost O(8n) → O(10n).
 
-Přidat páté pozadí s vzorem **A5⊕A10** (fyzická šachovnice, stejný vzor jako [P1](#p1--fyzický-checkerboard-šachovnice), makro `CHECKER_PATTERN`): každá fyzicky sousední buňka dostane opačnou hodnotu — nejhorší případ pro coupling faults citlivé na datové pozadí. Složitost se zvýší z O(8n) na O(10n), časově zanedbatelné.
+Implementační detail: pozadí `P` je adresně závislé, proto má 5. průchod vlastní smyčky (vzor se počítá makrem z `HL`, v *ok větvích se přepočítá, protože `SEND_ERR_LINE` zachová `HL`) — konstantní smyčka pro 4 pozadí zůstala beze změny. Ověřeno v emulátoru (fill v paměti sedí, kompletní test bez falešných chyb).

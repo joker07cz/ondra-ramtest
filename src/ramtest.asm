@@ -1100,6 +1100,58 @@ P5_TEST:
         pop  bc
         djnz .bg
 
+        ; --- 5. pruchod: fyzicky checkerboard A5^A10 (moving inversions) ---
+        ; Pozadi P = CHECKER_PATTERN(adresa) misto konstanty. V *ok vetvich
+        ; se P prepocita z HL (SEND_ERR_LINE zachova HL), aby to bylo korektni
+        ; i po chybe. Makro nici jen A; C drzi ocekavanou hodnotu pro chybu.
+        ld   hl,HIGH_START          ; fill P
+.cfill: CHECKER_PATTERN
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.cfill
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.cfill
+
+        ld   hl,HIGH_START          ; asc(rP, w!P)
+.cfwd:  CHECKER_PATTERN
+        ld   c,a                    ; C = P = ocekavana
+        ld   a,(hl)
+        cp   c
+        jr   z,.cfwdok
+        ld   d,c
+        ld   e,a
+        call SEND_ERR_LINE
+.cfwdok: CHECKER_PATTERN            ; prepocti P (HL zachovano)
+        cpl                         ; !P
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.cfwd
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.cfwd
+
+        ld   hl,HIGH_END            ; desc(r!P, wP)
+.cbwd:  CHECKER_PATTERN
+        cpl
+        ld   c,a                    ; C = !P = ocekavana
+        ld   a,(hl)
+        cp   c
+        jr   z,.cbwdok
+        ld   d,c
+        ld   e,a
+        call SEND_ERR_LINE
+.cbwdok: CHECKER_PATTERN            ; prepocti P
+        ld   (hl),a                 ; zapis P
+        dec  hl
+        ld   a,h
+        cp   HIGH_START>>8
+        jr   nc,.cbwd
+
         call PASS_DONE
         ret
 
@@ -1525,6 +1577,53 @@ p2_P5_TEST:
         inc  hl
         pop  bc
         djnz .bg
+
+        ; --- 5. pruchod: fyzicky checkerboard A5^A10 (moving inversions) ---
+        ; Meze pres HL+A (uvolni BC), pozadi P = CHECKER_PATTERN(adresa),
+        ; v *ok vetvich prepocteno z HL (p2_SEND_ERR_LINE zachova HL). Makro nici A.
+        ld   hl,LOW_START           ; fill P
+.cfill: CHECKER_PATTERN
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0C0H                   ; LOW_END+1 = C000H
+        jr   c,.cfill
+
+        ld   hl,LOW_START           ; asc(rP, w!P)
+.cfwd:  CHECKER_PATTERN
+        ld   c,a
+        ld   a,(hl)
+        cp   c
+        jr   z,.cfwdok
+        ld   d,c
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.cfwdok: CHECKER_PATTERN            ; prepocti P (HL zachovano)
+        cpl
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0C0H
+        jr   c,.cfwd
+
+        ld   hl,LOW_END             ; desc(r!P, wP)
+.cbwd:  CHECKER_PATTERN
+        cpl
+        ld   c,a
+        ld   a,(hl)
+        cp   c
+        jr   z,.cbwdok
+        ld   d,c
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.cbwdok: CHECKER_PATTERN            ; prepocti P
+        ld   (hl),a
+        ld   a,h
+        or   l
+        jr   z,.cp5done             ; zpracovano 0000H, konec
+        dec  hl
+        jr   .cbwd
+.cp5done:
 
         call p2_PASS_DONE
         ret
