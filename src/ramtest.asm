@@ -38,6 +38,25 @@ LOW_START  EQU 00000H
 LOW_END    EQU 0BFFFH
 
 ; ============================================================
+; Spolecna makra (vzdy, i bez SERIAL)
+; ============================================================
+
+; CHECKER_PATTERN: HL=adresa -> A = 00H/FFH podle fyzicke sachovnice A5^A10.
+; A5 = LSB radkove adresy DRAM (bit5 v L), A10 = LSB sloupcove (bit2 v H).
+; Fyzicky sousedni bunka (radek+-1 nebo sloupec+-1) ma vzdy opacnou hodnotu.
+; Nici jen A a priznaky; HL, BC, DE zachovany — funguje i bezzasobnikove.
+    MACRO CHECKER_PATTERN
+        ld   a,h
+        add  a,a
+        add  a,a
+        add  a,a            ; bit2(H)=A10 -> bit5
+        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+        and  020H           ; izoluj bit5 -> 000H / 020H
+        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+        sbc  a,a            ; carry? 0FFH : 000H
+    ENDM
+
+; ============================================================
 ; Casovaci konstanty (2 MHz, VEN=0, 9600 Bd 8N2) — jen pro SERIAL
 ; Perioda bitu = 1/9600 s = 104 us = 208 T pri 2 MHz.
 ; DELAYA n: smycka "ld a,n / dec a / jr nz" = 16n+2 T.
@@ -702,19 +721,19 @@ SEND_ERR_LINE:
     ENDIF
 
 ; ============================================================
-; P1: Checkerboard — 55/AA dle parity adresy + invers
+; P1: Fyzicky checkerboard (A5^A10) — 00H/FFH dle fyzicke parity + invers
+;
+; Kazda bunka cela 0 nebo cela 1; fyzicky sousedni bunka (DRAM radek/sloupec
+; +-1) ma vzdy opacnou hodnotu. Kazdy z 8 cipu vidi vlastni sachovnici.
 ; ============================================================
 
 P1_TEST:
         call PASS_INIT
 
+        ; --- prubeh 1: zapis vzoru, overeni ---
         ld   hl,HIGH_START
-.w1:    ld   a,l
-        and  01H
-        ld   a,055H
-        jr   z,.e1
-        ld   a,0AAH
-.e1:    ld   (hl),a
+.w1:    CHECKER_PATTERN
+        ld   (hl),a
         inc  hl
         ld   a,h
         cp   0FFH
@@ -724,12 +743,9 @@ P1_TEST:
         jr   c,.w1
 
         ld   hl,HIGH_START
-.v1:    ld   a,l
-        and  01H
-        ld   c,055H
-        jr   z,.e2
-        ld   c,0AAH
-.e2:    ld   a,(hl)
+.v1:    CHECKER_PATTERN
+        ld   c,a            ; ocekavana hodnota
+        ld   a,(hl)
         cp   c
         jr   z,.ok1
         ld   d,c
@@ -743,13 +759,11 @@ P1_TEST:
         cp   STACK_BLOCK_START & 0FFH
         jr   c,.v1
 
+        ; --- prubeh 2: invertovany vzor, overeni ---
         ld   hl,HIGH_START
-.w2:    ld   a,l
-        and  01H
-        ld   a,0AAH
-        jr   z,.e3
-        ld   a,055H
-.e3:    ld   (hl),a
+.w2:    CHECKER_PATTERN
+        cpl
+        ld   (hl),a
         inc  hl
         ld   a,h
         cp   0FFH
@@ -759,12 +773,10 @@ P1_TEST:
         jr   c,.w2
 
         ld   hl,HIGH_START
-.v2:    ld   a,l
-        and  01H
-        ld   c,0AAH
-        jr   z,.e4
-        ld   c,055H
-.e4:    ld   a,(hl)
+.v2:    CHECKER_PATTERN
+        cpl
+        ld   c,a            ; ocekavana hodnota (invertovana)
+        ld   a,(hl)
         cp   c
         jr   z,.ok2
         ld   d,c
@@ -1164,14 +1176,11 @@ p2_halt:
 p2_P1_TEST:
         call p2_PASS_INIT
 
+        ; --- prubeh 1: zapis vzoru, overeni ---
         ld   hl,LOW_START
         ld   bc,0C000H
-.w1:    ld   a,l
-        and  01H
-        ld   a,055H
-        jr   z,.e1
-        ld   a,0AAH
-.e1:    ld   (hl),a
+.w1:    CHECKER_PATTERN
+        ld   (hl),a
         inc  hl
         dec  bc
         ld   a,b
@@ -1180,12 +1189,9 @@ p2_P1_TEST:
 
         ld   hl,LOW_START
         ld   bc,0C000H
-.v1:    ld   a,l
-        and  01H
-        ld   d,055H
-        jr   z,.e2
-        ld   d,0AAH
-.e2:    ld   a,(hl)
+.v1:    CHECKER_PATTERN
+        ld   d,a            ; ocekavana hodnota
+        ld   a,(hl)
         cp   d
         jr   z,.ok1
         ld   e,a
@@ -1196,14 +1202,12 @@ p2_P1_TEST:
         or   c
         jr   nz,.v1
 
+        ; --- prubeh 2: invertovany vzor, overeni ---
         ld   hl,LOW_START
         ld   bc,0C000H
-.w2:    ld   a,l
-        and  01H
-        ld   a,0AAH
-        jr   z,.e3
-        ld   a,055H
-.e3:    ld   (hl),a
+.w2:    CHECKER_PATTERN
+        cpl
+        ld   (hl),a
         inc  hl
         dec  bc
         ld   a,b
@@ -1212,12 +1216,10 @@ p2_P1_TEST:
 
         ld   hl,LOW_START
         ld   bc,0C000H
-.v2:    ld   a,l
-        and  01H
-        ld   d,0AAH
-        jr   z,.e4
-        ld   d,055H
-.e4:    ld   a,(hl)
+.v2:    CHECKER_PATTERN
+        cpl
+        ld   d,a            ; ocekavana hodnota (invertovana)
+        ld   a,(hl)
         cp   d
         jr   z,.ok2
         ld   e,a

@@ -4,8 +4,8 @@ Standalone ROM program pro diagnostiku celých 64 kB RAM počítače **Tesla Ond
 
 ## Základní informace
 
-- **CPU:** Z80 @ 2 MHz
-- **RAM:** 64 kB DRAM
+- **CPU:** Z80 (U880D) @ 2 MHz
+- **RAM:** 64 kB DRAM — 8× К565РУ5Г (4164-ekvivalent), jeden čip na datový bit; regeneraci zajišťuje registr `R` procesoru (128 cyklů/2 ms)
 - **Indikace výsledku:** zvukový tón + LED (zelená = OK, žlutá = chyba); každý ze 8 bitů odblinkuje zvlášť — přímo identifikuje vadný DRAM čip
 - **Sériový výstup** *(volitelné, `--define SERIAL`)*: 9600 Bd, 8N2, pin 20 (síť OUT) + pin 5 (GND) konektoru X1, TTL úroveň — zobrazuje podrobný průběh testu, adresy a hodnoty chybných buněk a souhrnný počet chyb
 - **Během testu:** VEN=0 (obrazovka zhasnuta, žádné DMA), přerušení zakázána
@@ -57,17 +57,17 @@ Stisk NMI kdykoliv restartuje celý test od začátku.
 
 | ID | Název | Složitost | Co chytá |
 |----|-------|-----------|----------|
-| P1 | Checkerboard | O(n) | Stuck-at bity, coupling uvnitř bajtu |
+| P1 | Fyzický checkerboard (A5⊕A10) | O(n) | Stuck-at bity, hrubé zkraty mezi fyzicky sousedními buňkami |
 | P2 | Adresová jednoznačnost | O(n) | Vadné adresové linky, zrcadlení paměti |
 | P3 | March C− | O(10n) | Stuck-at, transition faults, nelinkované coupling faults |
 | P4 | March B | O(11n) | Navíc linkované coupling faults |
 | P5 | Moving inversions | O(8n) | Coupling závislý na datovém pozadí |
 
-### P1 — Checkerboard (šachovnice)
+### P1 — Fyzický checkerboard (šachovnice)
 
-Zapíše střídavě `55H` (`01010101`) a `AAH` (`10101010`) podle parity adresy — sousední buňky mají vždy opačný vzor. Ověří, pak totéž s invertovaným vzorem (`AAH`/`55H`).
+Do každé buňky zapíše `00H` nebo `FFH` podle **fyzické parity `A5 ⊕ A10`** (A5 = LSB řádkové adresy DRAM, A10 = LSB sloupcové — viz [docs/dram_fault_models.md](docs/dram_fault_models.md) §4). Každá buňka je tak celá 0 nebo celá 1 a její **fyzicky sousední buňka** (DRAM řádek/sloupec ±1) má vždy opačnou hodnotu. Ověří, pak totéž s invertovaným vzorem. V lineárním adresovém prostoru to vypadá jako 32B bloky stejné hodnoty, které se každý 1 kB invertují.
 
-Jde o rychlý smoke test. Výsledek je k dispozici po pár sekundách a hned indikuje hrubý stav paměti. Chytá stuck-at bity (bit trvale v 0 nebo v 1) a coupling uvnitř bajtu (nastavení jednoho bitu ovlivní jiný bit ve stejné buňce).
+Jde o rychlý smoke test. Výsledek je k dispozici po pár sekundách a hned indikuje hrubý stav paměti. Chytá stuck-at bity (bit trvale v 0 nebo v 1) a hrubé zkraty mezi fyzicky sousedními buňkami v rámci jednoho čipu — nejhorší případ pro coupling mezi sousedy. (Vzor `00H`/`FFH`, ne `55H`/`AAH`: každý z 8 čipů nese jeden bit a fyzické sousedství je dané adresou, stejné pro všechny čipy. Coupling *uvnitř bajtu* na Ondrovi fyzicky nehrozí — mezi samostatnými čipy není vazební cesta.)
 
 ### P2 — Adresová jednoznačnost
 
@@ -114,7 +114,7 @@ Pro každé ze čtyř pozadí `P ∈ {00H, FFH, 55H, AAH}`:
 
 Čtyři různá pozadí odhalí coupling faults závislé na konkrétním datovém vzoru (data-background sensitive faults), které March testy s pouhými `00H`/`FFH` mohou minout. Nejdůkladnější test — trvá nejdéle.
 
-> **Retenční test není zařazen** — Z80 obnovuje DRAM registrem `R` při každé instrukci (včetně `HALT`), refresh tedy nelze softwarově zastavit.
+> **Retenční test zatím není zařazen, ale šel by doplnit.** Refresh nejde softwarově *zastavit* — registr `R` procesoru obnovuje DRAM při každém M1 cyklu (i během `HALT`). Jde ho ale *přesměrovat*: smyčka `ld r,a` drží `R` na nule, takže se obnovuje jen pár řádků a zbytek po >2 ms ztratí obsah — z toho lze postavit retenční průchod (P6). Čip К565РУ5Г je 128cyklový/2 ms, takže 7bitový refresh registrem `R` jinak plně stačí. Podrobně v [docs/dram_fault_models.md](docs/dram_fault_models.md).
 
 ## Sériový výstup *(volitelné, `build.bat SERIAL`)*
 
@@ -183,3 +183,26 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 ## Kalibrace sériové linky
 
 Časování je kalibrováno na **2 MHz, VEN=0** (9615 Bd, odchylka −0,5 %). Při rozsypaných datech na terminálu je třeba prohodit `PORT10_IDLE` a `PORT10_IDLE & ~04H` v makrech — polarita TX závisí na zapojení level-shifteru.
+
+## TODO — plánovaná vylepšení
+
+### ~~TODO-1: P1 — fyzický checkerboard místo A0-parity~~ ✅ HOTOVO
+
+Implementováno: P1 nyní zapisuje `00H`/`FFH` podle fyzické parity `A5 ⊕ A10` (makro `CHECKER_PATTERN` v `src/ramtest.asm`). Popis viz sekce [P1 výše](#p1--fyzický-checkerboard-šachovnice). Ověřeno v emulátoru — vzor v paměti odpovídá (32B bloky, 1 kB inverze), kompletní test projde bez falešných chyb.
+
+### TODO-2: P0 — rozšíření testované oblasti pro fyzický checkerboard
+
+Stávající P0 testuje pouze `FFC0H–FFFFH` (64 B — budoucí zásobník). Při fyzickém checkerboardu je ale nutné, aby i **fyzičtí sousedé** testovaných buněk měli správný vzor — jinak coupling faults z okolí zásobníku P0 neodhalí.
+
+Fyzická geometrie stackového bloku (A14=A15=1 pro celý blok):
+- Všechny buňky `FFC0H–FFFFH` leží na fyzickém okraji sloupcové dimenze (sloupec 511 = max z 512) → **žádný col+1 soused neexistuje**.
+- **Col-1 sousedé** (−`0x400`): vždy v `FBC0H–FBFFH` (64 B, 1 kB níže).
+- **Řádkoví sousedé** (±1 řádek DRAM): většinou uvnitř stackového bloku, část v `FF80H–FFBFH` (64 B těsně pod stackem).
+
+Minimální oblast pro P0: **`FBC0H–FFFFH`** (= 0x440 = 1088 B souvislý blok). Pokryje zásobník i všechny jeho fyzické sousedy. Stále běží čistě z ROM v registrech (O(n), žádný stack). Část `FBC0H–FFBFH` P1 následně přepíše — nevadí.
+
+### TODO-3: P5 — přidat fyzický checkerboard jako páté pozadí
+
+Stávající P5 používá čtyři pozadí: `00H`, `FFH`, `55H`, `AAH`. Pozadí `55H`/`AAH` alternují podle A0 (= řádkový bit AM2, váha 4) — **nevytváří fyzickou šachovnici** v matrici DRAM, takže data-background sensitive coupling faults mezi fyzicky sousedními buňkami nemusejí být odhaleny.
+
+Přidat páté pozadí s vzorem **A5⊕A10** (fyzická šachovnice, stejný vzor jako [P1](#p1--fyzický-checkerboard-šachovnice), makro `CHECKER_PATTERN`): každá fyzicky sousední buňka dostane opačnou hodnotu — nejhorší případ pro coupling faults citlivé na datové pozadí. Složitost se zvýší z O(8n) na O(10n), časově zanedbatelné.
