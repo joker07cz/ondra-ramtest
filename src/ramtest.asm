@@ -164,13 +164,17 @@ reset:
         ORG  0066H
     IFDEF RETENTION
 ; NMI vektor — dispatch pres IY: 0 = restart testu, p6_retention = retencni test.
-; Nejdriv obnovi ROM (MP1=0), pak JP (IY) — IY i cil tak bezi z ROM.
-nmi:    xor  a
+; Nejdriv zhasne LED+zvuk (PORT10), obnovi ROM (MP1=0), pak JP (IY).
+nmi:    ld   a,PORT10_IDLE         ; LED off, zvuk off (zustaly by z blink_diag)
+        out  (PORT10),a
+        xor  a                      ; CTRL_ROM = 0
         out  (PORT3),a
         jp   (iy)
     ELSE
 ; NMI vektor — restart celeho testu.
-nmi:    xor  a
+nmi:    ld   a,PORT10_IDLE
+        out  (PORT10),a
+        xor  a
         out  (PORT3),a
         jp   0000H
     ENDIF
@@ -1892,8 +1896,8 @@ p2_PASS_DONE:
     ENDIF   ; SERIAL
 
 ; Nainstaluje NMI handler do RAM na adresu 0066H.
-; Handler: XOR A / OUT (PORT3),A / JP 0000H  (bez RETENTION, 6 bajtu)
-;          XOR A / OUT (PORT3),A / JP (IY)   (s RETENTION, 5 bajtu)
+; Handler: LD A,0FH / OUT (0AH),A / XOR A / OUT (03H),A / JP 0000H  (bez RETENTION, 10 bajtu)
+;          LD A,0FH / OUT (0AH),A / XOR A / OUT (03H),A / JP (IY)   (s RETENTION, 9 bajtu)
 ; Po OUT (MP1=0) uz CPU cte bajty z ROM — ROM ma na 0066H identicky kod, takze
 ; zaverecny skok (JP 0000H, resp. JP (IY)) se provede spravne i z ROM.
 ; Predpoklad: ROM handler na 0066H musi byt bajt-po-bajtu stejny jako p2_NMI_CODE.
@@ -1911,6 +1915,8 @@ p2_install_nmi:
         ret
 
 p2_NMI_CODE:
+        DB   03EH, PORT10_IDLE  ; LD A,PORT10_IDLE  (LED off, zvuk off)
+        DB   0D3H, PORT10       ; OUT (PORT10),A
         DB   0AFH               ; XOR A  (= CTRL_ROM = 0)
         DB   0D3H, PORT3        ; OUT (PORT3),A
     IFDEF RETENTION
