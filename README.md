@@ -51,7 +51,7 @@ Stisk NMI kdykoliv restartuje celý test od začátku.
 
 - **Fáze 0 a 1** (ROM na `0000–3FFF`): NMI handler je v ROM na adrese `0066H` — funguje vždy, i při chybovém `HALT` ve fázi 0.
 - **Fáze 2** (RAM na `0000–BFFF`): handler se instaluje do RAM na `0066H` před každým průchodem a obnovuje po jeho skončení. Funguje spolehlivě **mezi průchody** a **po finálním `HALT`**. Během aktivního průchodu ho test přepíše — NMI v tu chvíli nefunguje.
-- Handler v RAM navíc obnoví ROM režim (`MP1=0`) před skokem na `0000H`, takže restart vždy proběhne čistě.
+- Handler nejprve nastaví `PORT10 = 0x0F` (LED off, zvuk off) — pokud NMI přišlo uprostřed `blink_diag`, stav LEDky/tónu se okamžitě zruší. Pak obnoví ROM režim (`MP1=0`) a skočí na cíl.
 - **Build s `RETENTION`:** NMI stisknutý **až po** zobrazení výsledků (`blink_diag`) nespustí restart, ale **retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)**. NMI kdykoli jindy — během P0–P5 i během/po P6 — restartuje normálně. Dispatch řeší registr `IY` (handler dělá `JP (IY)`): `0` = restart, adresa `p6_retention` = P6.
 
 ## Testovací algoritmy
@@ -204,10 +204,10 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
 
 ```bat
-build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1800 B, vejde se do 2716
-build.bat SERIAL             ; + plný sériový výstup                     → ~2983 B, vyžaduje 2764
-build.bat RETENTION          ; + retenční průchod P6 (blink-only)        → ~2675 B, vyžaduje 2764
-build.bat SERIAL RETENTION   ; vše dohromady                            → ~4645 B, vyžaduje 2764
+build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1807 B, vejde se do 2716
+build.bat SERIAL             ; + plný sériový výstup                     → ~2991 B, vyžaduje 2764
+build.bat RETENTION          ; + retenční průchod P6 (blink-only)        → ~2683 B, vyžaduje 2764
+build.bat SERIAL RETENTION   ; vše dohromady                            → ~4653 B, vyžaduje 2764
 ```
 
 Výstup: `build/ramtest.bin` — surový ROM image. Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). Lze kombinovat. P6 se do 2716 nevejde — vyžaduje 2764.
@@ -256,4 +256,4 @@ Implementační detail: pozadí `P` je adresně závislé, proto má 5. průchod
 
 ### ~~TODO-4: P6 — retenční test (R-starvation)~~ ✅ HOTOVO
 
-Implementováno pod přepínačem `RETENTION` (popis viz sekce [P6 výše](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)). Spouští se ručně přes NMI po zobrazení výsledků (dispatch přes `IY`/`JP (IY)`), 16 cyklů (vzor × starve-hodnota × perioda 2/16 ms × region), region `0000–3FFF` přes position-independent stub v `8000H` s přepnutím `MP1=1`. Chybné bity se kumulují do `IXL` a předají do `blink_diag`. Se `SERIAL` každý cyklus vypíše řádek `P6 <region> p<vzor> SV<sv> <T> bits=<bitmapa>`; tisk běží mezi hladověními, takže P6 udrží plné pokrytí a před výpisem si obnoví zásobník (`ld sp,0`). Ověřeno v emulátoru: na zdravé RAM všech 16 cyklů `bits=00`, injekce 1bitové vady (poke po hladovění) se projeví na správném řádku (`bits=01`) a v `IXL`; NMI během P0–P5 i po P6 restartuje.
+Implementováno pod přepínačem `RETENTION` (popis viz sekce [P6 výše](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)). Spouští se ručně přes NMI po zobrazení výsledků (dispatch přes `IY`/`JP (IY)`), 16 cyklů (vzor × starve-hodnota × perioda 2/16 ms × region), region `0000–3FFF` přes position-independent stub v `8000H` s přepnutím `MP1=1`. Chybné bity se kumulují do `IXL` a předají do `blink_diag`. Se `SERIAL` každý cyklus vypíše řádek `P6 <region> p<vzor> SV<sv> <T> bits=<bitmapa>`; tisk běží mezi hladověními, takže P6 udrží plné pokrytí a před výpisem si obnoví zásobník (`ld sp,0`). Ověřeno v emulátoru: na zdravé RAM všech 16 cyklů `bits=00`, injekce 1bitové vady (poke po hladovění) se projeví na správném řádku (`bits=01`) a v `IXL`; NMI během P0–P5 i po P6 restartuje. Časování starvation ověřeno měřením T-state čítače: 2ms smyčka = 4 020 T (2,010 ms @ 2 MHz), 16ms smyčka = 32 018 T (16,009 ms @ 2 MHz) — odchylka < 0,1 % od cíle. NMI handler rozšířen o reset `PORT10` (LED off, zvuk off) jako první instrukce — stav po `blink_diag` se okamžitě vymaže při stisku NMI.
