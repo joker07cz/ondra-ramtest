@@ -150,6 +150,9 @@ Nstop EQU 26
 
 reset:
         di
+    IFDEF RETENTION
+        ld   iy,0           ; NMI dispatch (0 = restart testu) — viz nmi nize
+    ENDIF
         ld   a,CTRL_ROM
         out  (PORT3),a
         ld   a,PORT10_IDLE
@@ -158,11 +161,19 @@ reset:
 
         DEFS 0066H-$,0  ; vyplneni do NMI vektoru
 
-; NMI vektor — restart celeho testu.
         ORG  0066H
+    IFDEF RETENTION
+; NMI vektor — dispatch pres IY: 0 = restart testu, p6_retention = retencni test.
+; Nejdriv obnovi ROM (MP1=0), pak JP (IY) — IY i cil tak bezi z ROM.
+nmi:    xor  a
+        out  (PORT3),a
+        jp   (iy)
+    ELSE
+; NMI vektor — restart celeho testu.
 nmi:    xor  a
         out  (PORT3),a
         jp   0000H
+    ENDIF
 
 ; ============================================================
 ; Faze 0 — test FBC0H-FFFFH (zasobnikovy blok + fyzicti sousede), v registrech
@@ -452,6 +463,212 @@ blink_diag_d2i:
         jr   blink_diag_outer
 
 ; ============================================================
+; P6 — Retencni test DRAM (R-starvation). Jen s prepinacem RETENTION.
+;
+; Spousti se RUCNE pres NMI az PO zobrazeni vysledku P0-P5 (blink_diag).
+; Bezi z ROM, VEN=0, BEZZASOBNIKOVE. Zamerne nici RAM, proto nesmi byt
+; soucasti retezce P0-P5.
+;
+; Princip (viz docs/dram_fault_models.md sekce 5): zapis vzor -> "vyhladov"
+; refresh registr R po dobu T (drzime R pevne -> regeneruje jen ~6 radku,
+; zbytek matice ztraci naboj) -> precti zpet. Bunky, ktere do T ztratily
+; obsah, jsou retencne slabe.
+;
+; Matice 16 cyklu = vzor {00,FF} x starve_val {0,64} x perioda {2,16 ms}
+; x region {4000-FFFF, 0000-3FFF}. Dva starve_val pokryji vsech 128 radku
+; (kazdy prubeh hladovi vse krome SV..SV+5). Chyby ze vsech -> IXL -> blink_diag.
+;
+; Region 0000-3FFF je pri MP1=0 prekryt ROM, proto pres stub zkopirovany do
+; 8000H, ktery prepne MP1=1, provede fill/compare a vrati se do ROM.
+; Pozn.: hladoveni bezi z ROM (MP1=0), do 0000-3FFF nikdo nesaha a stub nebezi
+; -> starvace 0000-3FFF je cista a uplna (stejne jako 4000-FFFF). compare-stub
+; bezi az PO hladoveni, takze probehle hladoveni nijak nezkresluje. NMI behem
+; kratkych oken MP1=1 muze spadnout (akceptovany kompromis).
+; ============================================================
+
+    IFDEF RETENTION
+
+P6_SV0      EQU 0           ; starve pass 1: R drzi radky 0..5
+P6_SV1      EQU 64          ; starve pass 2: R drzi radky 64..69 (kryje slepe misto)
+P6_CNT_2MS  EQU 103         ; ~2 ms  (39 T/iter @ 2 MHz) — kontrola katalogove spec
+P6_CNT_16MS EQU 821         ; ~16 ms — realny worst-case Ondry (VEN=1, jednou/snimek)
+P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
+
+; P6_HIGH: jeden cyklus pro region 4000-FFFF (cely z ROM).
+; SERIAL: announce radku, po teste re-arm SP a tisk chybnych bitu cyklu (B).
+    MACRO P6_HIGH patt, sv, cnt, tstr
+    IFDEF SERIAL
+        ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
+        call SENDSTR
+        ld   a,patt
+        call SENDHEX8
+        ld   de,MSG_P6_SV           ; " SV"
+        call SENDSTR
+        ld   a,sv
+        call SENDHEX8
+        ld   de,tstr                ; " 02ms" / " 16ms"
+        call SENDSTR
+    ENDIF
+        ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
+        ld   c,patt
+.f:     ld   (hl),c
+        inc  hl
+        ld   a,h
+        or   l
+        jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+        ld   c,sv                   ; --- starve ---
+        ld   de,cnt
+.s:     ld   a,c
+        ld   r,a
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,.s
+        ld   hl,HIGH_START          ; compare 4000-FFFF
+        ld   c,patt
+        ld   b,0                    ; B = chybne bity tohoto cyklu
+.c:     ld   a,(hl)
+        xor  c                      ; chybne bity bajtu (0 = OK)
+        or   b
+        ld   b,a                    ; B |= chybne bity
+        inc  hl
+        ld   a,h
+        or   l
+        jr   nz,.c
+        ld   a,ixl                  ; akumuluj cyklus do IXL
+        or   b
+        ld   ixl,a
+    IFDEF SERIAL
+        ld   sp,0000H               ; re-arm zasobniku (FFC0-FFFF prepsano fillem)
+        ld   de,MSG_P6_BITS         ; " bits="
+        call SENDSTR
+        ld   a,b
+        call SENDHEX8
+        call SENDCRLF
+    ENDIF
+    ENDM
+
+; P6_LOW: jeden cyklus pro region 0000-3FFF (pres stub na 8000H, MP1=1).
+; cmpstub vraci chybne bity cyklu v B; SERIAL announce + tisk jako P6_HIGH.
+    MACRO P6_LOW patt, sv, cnt, tstr
+    IFDEF SERIAL
+        ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
+        call SENDSTR
+        ld   a,patt
+        call SENDHEX8
+        ld   de,MSG_P6_SV           ; " SV"
+        call SENDSTR
+        ld   a,sv
+        call SENDHEX8
+        ld   de,tstr                ; " 02ms" / " 16ms"
+        call SENDSTR
+    ENDIF
+        ld   hl,p6_fillstub         ; fill-stub -> 8000H
+        ld   de,P6_STUB
+        ld   bc,p6_fillstub_end-p6_fillstub
+        ldir
+        ld   c,patt                 ; C=vzor, DE=navrat do ROM
+        ld   de,.r1
+        jp   P6_STUB
+.r1:    ld   c,sv                   ; --- starve (z ROM, MP1=0) ---
+        ld   de,cnt
+.s:     ld   a,c
+        ld   r,a
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,.s
+        ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
+        ld   de,P6_STUB
+        ld   bc,p6_cmpstub_end-p6_cmpstub
+        ldir
+        ld   c,patt
+        ld   de,.r2
+        jp   P6_STUB
+.r2:    ld   a,ixl                  ; cmpstub vratil chybne bity cyklu v B -> IXL
+        or   b
+        ld   ixl,a
+    IFDEF SERIAL
+        ld   sp,0000H               ; re-arm zasobniku
+        ld   de,MSG_P6_BITS         ; " bits="
+        call SENDSTR
+        ld   a,b
+        call SENDHEX8
+        call SENDCRLF
+    ENDIF
+    ENDM
+
+p6_retention:
+        ld   iy,0                   ; dalsi NMI (i behem retence) = kompletni restart
+        ld   ix,0                   ; IXL = akumulator chybnych bitu (IXH nepouzit)
+    IFDEF SERIAL
+        ld   sp,0000H               ; zasobnik pro tisk (vrchol RAM)
+        ld   de,MSG_P6_BANNER
+        call SENDSTR
+    ENDIF
+
+        P6_HIGH 000H, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 000H, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_HIGH 000H, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 000H, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  000H, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  000H, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  000H, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  000H, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+        P6_HIGH 0FFH, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 0FFH, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_HIGH 0FFH, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 0FFH, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  0FFH, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  0FFH, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  0FFH, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  0FFH, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+
+        ld   a,ixl                  ; vysledek (bitmapa retencne slabych cipu)
+        jp   blink_diag             ; ROM rutina; nikdy nevrati
+
+; --- Stuby pro region 0000-3FFF (kopiruji se do 8000H) ---
+; Position-independent (jen jr / registrove skoky). Vstup: C=vzor, DE=navrat v ROM.
+; fillstub nici A,HL; cmpstub nici A,HL a vraci chybne bity cyklu v B (IXL nechava).
+; Oba zachovavaji C,DE,IXH,IY.
+
+p6_fillstub:
+        ld   a,CTRL_RAM             ; MP1=1: cele 0000-FFFF = RAM
+        out  (PORT3),a
+        ld   hl,00000H
+.fs:    ld   (hl),c                 ; fill 0000-3FFF vzorem
+        inc  hl
+        ld   a,h
+        cp   040H
+        jr   c,.fs
+        ld   a,CTRL_ROM             ; MP1=0: ROM zpet na 0000-3FFF
+        out  (PORT3),a
+        ex   de,hl
+        jp   (hl)                   ; navrat do ROM
+p6_fillstub_end:
+
+p6_cmpstub:
+        ld   a,CTRL_RAM
+        out  (PORT3),a
+        ld   b,0                    ; B = chybne bity tohoto cyklu (LDIR ho prepsal)
+        ld   hl,00000H
+.cs:    ld   a,(hl)                 ; compare 0000-3FFF
+        xor  c                      ; chybne bity bajtu
+        or   b
+        ld   b,a                    ; B |= chybne bity
+        inc  hl
+        ld   a,h
+        cp   040H
+        jr   c,.cs
+        ld   a,CTRL_ROM
+        out  (PORT3),a
+        ex   de,hl
+        jp   (hl)
+p6_cmpstub_end:
+
+    ENDIF   ; RETENTION
+
+; ============================================================
 ; Seriove rutiny — BEZZASOBNIKOVE (faze 0)
 ;
 ; Pouzivaji "continuation-passing" styl: volajici ulozi adresu
@@ -594,6 +811,9 @@ ERR_SHOWN EQU STACK_BLOCK_START + 5   ; FFC5H — 1 B, pocet vypsanych radku (ma
     ENDIF
 
 phase1:
+    IFDEF RETENTION
+        ld   iy,0           ; po fazi 0 (kde SERIAL prechodne pouziva IY) zpet na restart
+    ENDIF
         xor  a
         ld   (ERR_BITS),a
     IFDEF SERIAL
@@ -1172,6 +1392,9 @@ RELOC_SRC:
         DISP RELOC_DST
 
 p2_start:
+    IFDEF RETENTION
+        ld   iy,0                   ; NMI behem faze 2 = restart
+    ENDIF
         ld   a,CTRL_RAM
         out  (PORT3),a              ; MP1=1: ROM odpojena, dolni RAM aktivni
 
@@ -1228,6 +1451,9 @@ p2_halt:
     ENDIF
         ld   a,CTRL_ROM
         out  (PORT3),a              ; MP1=0: ROM zpet na 0000H-3FFFH
+    IFDEF RETENTION
+        ld   iy,p6_retention        ; od ted NMI z blink_diag spusti retencni test
+    ENDIF
         ld   a,(ERR_BITS)
         jp   blink_diag             ; ROM rutina; nikdy nevrati
 
@@ -1666,9 +1892,10 @@ p2_PASS_DONE:
     ENDIF   ; SERIAL
 
 ; Nainstaluje NMI handler do RAM na adresu 0066H.
-; Handler: XOR A / OUT (PORT3),A / JP 0000H (6 bajtu).
-; Po OUT (MP1=0) uz CPU cte bajty z ROM — ale ROM ma na 0066H identicky kod
-; (stejny XOR A / OUT / JP 0000H), takze JP 0000H se provede spravne z ROM.
+; Handler: XOR A / OUT (PORT3),A / JP 0000H  (bez RETENTION, 6 bajtu)
+;          XOR A / OUT (PORT3),A / JP (IY)   (s RETENTION, 5 bajtu)
+; Po OUT (MP1=0) uz CPU cte bajty z ROM — ROM ma na 0066H identicky kod, takze
+; zaverecny skok (JP 0000H, resp. JP (IY)) se provede spravne i z ROM.
 ; Predpoklad: ROM handler na 0066H musi byt bajt-po-bajtu stejny jako p2_NMI_CODE.
 p2_install_nmi:
         push hl
@@ -1686,7 +1913,11 @@ p2_install_nmi:
 p2_NMI_CODE:
         DB   0AFH               ; XOR A  (= CTRL_ROM = 0)
         DB   0D3H, PORT3        ; OUT (PORT3),A
+    IFDEF RETENTION
+        DB   0FDH, 0E9H         ; JP (IY) — bajt-identicke s ROM @0066H (RETENTION)
+    ELSE
         DB   0C3H, 00H, 00H     ; JP 0000H
+    ENDIF
 p2_NMI_CODE_END:
 
 ; p2_SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
@@ -1850,4 +2081,13 @@ MSG_P2:     DB "P2 Adresa 4000-FFBF",13,10,0
 MSG_P3:     DB "P3 March-C 4000-FFBF",13,10,0
 MSG_P4:     DB "P4 March-B 4000-FFBF",13,10,0
 MSG_P5:     DB "P5 MovInv 4000-FFBF",13,10,0
+    IFDEF RETENTION
+MSG_P6_BANNER: DB "P6 Retention DRAM",13,10,0
+MSG_P6R_HI:    DB "P6 4000-FFFF p",0
+MSG_P6R_LO:    DB "P6 0000-3FFF p",0
+MSG_P6_SV:     DB " SV",0
+MSG_P6_T2:     DB " 02ms",0
+MSG_P6_T16:    DB " 16ms",0
+MSG_P6_BITS:   DB " bits=",0
+    ENDIF
     ENDIF

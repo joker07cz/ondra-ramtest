@@ -52,6 +52,7 @@ Stisk NMI kdykoliv restartuje celý test od začátku.
 - **Fáze 0 a 1** (ROM na `0000–3FFF`): NMI handler je v ROM na adrese `0066H` — funguje vždy, i při chybovém `HALT` ve fázi 0.
 - **Fáze 2** (RAM na `0000–BFFF`): handler se instaluje do RAM na `0066H` před každým průchodem a obnovuje po jeho skončení. Funguje spolehlivě **mezi průchody** a **po finálním `HALT`**. Během aktivního průchodu ho test přepíše — NMI v tu chvíli nefunguje.
 - Handler v RAM navíc obnoví ROM režim (`MP1=0`) před skokem na `0000H`, takže restart vždy proběhne čistě.
+- **Build s `RETENTION`:** NMI stisknutý **až po** zobrazení výsledků (`blink_diag`) nespustí restart, ale **retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)**. NMI kdykoli jindy — během P0–P5 i během/po P6 — restartuje normálně. Dispatch řeší registr `IY` (handler dělá `JP (IY)`): `0` = restart, adresa `p6_retention` = P6.
 
 ## Testovací algoritmy
 
@@ -114,7 +115,48 @@ Pro každé z pěti pozadí `P ∈ {00H, FFH, 55H, AAH, A5⊕A10}`:
 
 Různá pozadí odhalí coupling faults závislé na konkrétním datovém vzoru (data-background sensitive faults), které March testy s pouhými `00H`/`FFH` mohou minout. Páté pozadí je **fyzická šachovnice `A5⊕A10`** (stejný vzor jako [P1](#p1--fyzický-checkerboard-šachovnice), makro `CHECKER_PATTERN`) — pro fyzicky sousední buňky nejhorší případ, protože každá má opačné datové pozadí. Nejdůkladnější test — trvá nejdéle.
 
-> **Retenční test zatím není zařazen, ale šel by doplnit.** Refresh nejde softwarově *zastavit* — registr `R` procesoru obnovuje DRAM při každém M1 cyklu (i během `HALT`). Jde ho ale *přesměrovat*: smyčka `ld r,a` drží `R` na nule, takže se obnovuje jen pár řádků a zbytek po >2 ms ztratí obsah — z toho lze postavit retenční průchod (P6). Čip К565РУ5Г je 128cyklový/2 ms, takže 7bitový refresh registrem `R` jinak plně stačí. Podrobně v [docs/dram_fault_models.md](docs/dram_fault_models.md).
+> **Retenční test je k dispozici jako volitelný průchod P6** (přepínač `build.bat RETENTION`, viz sekce [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) níže). Refresh nejde softwarově *zastavit* — registr `R` procesoru obnovuje DRAM při každém M1 cyklu (i během `HALT`). Jde ho ale *přesměrovat*: smyčka `ld r,a` drží `R` na pevné hodnotě, takže se obnovuje jen pár řádků a zbytek po >2 ms ztratí obsah. Čip К565РУ5Г je 128cyklový/2 ms, takže 7bitový refresh registrem `R` jinak plně stačí. Podrobně v [docs/dram_fault_models.md](docs/dram_fault_models.md).
+
+## P6 — Retenční test DRAM (R-starvation) *(volitelné, `build.bat RETENTION`)*
+
+Doplňkový průchod pokrývající **data-retention faults** (DRF) — slábnoucí buňka, která ztratí náboj dřív, než ji refresh obnoví. P1–P5 to nezachytí: čtou paměť krátce po zápisu, kdy ani vadná buňka ještě náboj neztratila.
+
+### Princip
+
+Refresh nejde zastavit, ale jde *přesměrovat*: smyčka `ld r,a` drží `R` na pevné hodnotě `SV`, takže se obnovuje jen ~6 řádků `SV..SV+5` a zbytek matice po dobu `T` hladoví (ztrácí náboj). Pak se paměť přečte zpět — buňky, které do `T` ztratily obsah, jsou retenčně slabé. Hladovění běží **z ROM** (`MP1=0`), aby instrukční fetch neobnovoval testované řádky.
+
+### Proč se testuje i 16 ms
+
+К565РУ5Г má katalogovou retenci 2 ms. Na Ondrovi ale při zobrazení (VEN=1) drží video-DMA sběrnici přes celé viditelné pole a CPU — tedy i `R` — běží jen ve vertikálním zatemnění; každý řádek matice se tak reálně obnoví **jen jednou za snímek ≈ 16 ms**. Čip, který vydrží 2 ms, ale ne 16 ms, je v Ondrovi fakticky vadný, i když je „v katalogu". P6 proto testuje obě periody. (Odvozeno ze schématu: BUSRQ ← D24F ← D37.QA, bez horizontálního členu — podrobně [docs/dram_fault_models.md](docs/dram_fault_models.md) §5.)
+
+### Matice 16 cyklů
+
+2 vzory `{00H, FFH}` × 2 starve-hodnoty `{0, 64}` × 2 periody `{2 ms, 16 ms}` × 2 regiony `{4000–FFFF, 0000–3FFF}`. Dvě starve-hodnoty pokryjí všech 128 řádků (každý průchod ponechá naživu jen `SV..SV+5`). Region `0000–3FFF` je při `MP1=0` překrytý ROM, proto se fill i compare provedou přes malý position-independent stub zkopírovaný do `8000H`, který na okamžik přepne `MP1=1`. Chybné bity ze všech cyklů se kumulují (OR) a předají do `blink_diag` stejně jako u P0–P5 — žlutě blikne vadný čip.
+
+### Spuštění
+
+P6 **záměrně ničí RAM**, proto není součástí řetězce P0–P5. Spouští se **ručně přes NMI až po** zobrazení výsledků (když už `blink_diag` bliká). Druhý NMI — během nebo po P6 — restartuje celý test. Bez přepínače `RETENTION` se P6 nepřeloží a NMI vždy jen restartuje.
+
+### Sériový výstup *(se `SERIAL RETENTION`)*
+
+Každý cyklus se oznámí a po proběhnutí vypíše nalezené chybné bity:
+
+```
+P6 Retention DRAM
+P6 4000-FFFF p00 SV00 02ms bits=00
+P6 4000-FFFF p00 SV00 16ms bits=00
+...
+P6 0000-3FFF pFF SV40 16ms bits=00
+[→ blink_diag]
+```
+
+`p` = vzor, `SV` = starve-hodnota registru `R`, `bits=` = bitmapa retenčně slabých čipů v daném cyklu (`00` = OK). Tisk běží jen *mezi* hladověními (kdy je zásobník platný), ne během nich — proto P6 zachová plné pokrytí včetně `FFC0–FFFF` a zásobník si před každým výpisem obnoví (`ld sp,0`).
+
+### Omezení
+
+- **Slepé řádky `SV..SV+5`** drží `R` během hladovění naživu — kryje je druhý průchod (`SV=0` a `SV=64`).
+- Retence je **teplotně závislá**, takže P6 je indikativní, ne absolutní (měkký verdikt).
+- Běh trvá **~25 s** (dominuje 16× fill+compare celého regionu, ne samo hladovění).
 
 ## Sériový výstup *(volitelné, `build.bat SERIAL`)*
 
@@ -162,11 +204,13 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
 
 ```bat
-build.bat              ; blink-only (P1–P5, bez sériového výstupu) → ~1552 B, vejde se do 2716
-build.bat SERIAL       ; s plným sériovým výstupem                 → ~2736 B, vyžaduje 2764
+build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1800 B, vejde se do 2716
+build.bat SERIAL             ; + plný sériový výstup                     → ~2983 B, vyžaduje 2764
+build.bat RETENTION          ; + retenční průchod P6 (blink-only)        → ~2675 B, vyžaduje 2764
+build.bat SERIAL RETENTION   ; vše dohromady                            → ~4645 B, vyžaduje 2764
 ```
 
-Výstup: `build/ramtest.bin` — surový ROM image. Testy P1–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`.
+Výstup: `build/ramtest.bin` — surový ROM image. Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). Lze kombinovat. P6 se do 2716 nevejde — vyžaduje 2764.
 
 ## Parametry
 
@@ -187,7 +231,7 @@ Konstanty na začátku `src/ramtest.asm` lze upravit:
 
 ## Změny / vylepšení
 
-Vylepšení odvozená z analýzy fyzické topologie DRAM ([docs/dram_fault_models.md](docs/dram_fault_models.md)). Všechna tři hotová; zbývá ještě možný retenční průchod P6 (R-starvation, viz poznámka u [P5](#p5--moving-inversions)).
+Vylepšení odvozená z analýzy fyzické topologie DRAM ([docs/dram_fault_models.md](docs/dram_fault_models.md)). Všechna hotová včetně retenčního průchodu P6 (R-starvation).
 
 ### ~~TODO-1: P1 — fyzický checkerboard místo A0-parity~~ ✅ HOTOVO
 
@@ -209,3 +253,7 @@ Proč právě tento rozsah — fyzická geometrie stackového bloku (A14=A15=1 p
 Implementováno: P5 má páté pozadí `A5⊕A10` (fyzická šachovnice, makro `CHECKER_PATTERN`) jako samostatný 5. průchod v obou fázích. Předchozí pozadí `55H`/`AAH` alternují podle A0 (= řádkový bit AM2, váha 4), takže fyzickou šachovnici nevytvářejí; nové pozadí dá každé fyzicky sousední buňce opačné datové pozadí — nejhorší případ pro data-background sensitive coupling faults. Složitost O(8n) → O(10n).
 
 Implementační detail: pozadí `P` je adresně závislé, proto má 5. průchod vlastní smyčky (vzor se počítá makrem z `HL`, v *ok větvích se přepočítá, protože `SEND_ERR_LINE` zachová `HL`) — konstantní smyčka pro 4 pozadí zůstala beze změny. Ověřeno v emulátoru (fill v paměti sedí, kompletní test bez falešných chyb).
+
+### ~~TODO-4: P6 — retenční test (R-starvation)~~ ✅ HOTOVO
+
+Implementováno pod přepínačem `RETENTION` (popis viz sekce [P6 výše](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)). Spouští se ručně přes NMI po zobrazení výsledků (dispatch přes `IY`/`JP (IY)`), 16 cyklů (vzor × starve-hodnota × perioda 2/16 ms × region), region `0000–3FFF` přes position-independent stub v `8000H` s přepnutím `MP1=1`. Chybné bity se kumulují do `IXL` a předají do `blink_diag`. Se `SERIAL` každý cyklus vypíše řádek `P6 <region> p<vzor> SV<sv> <T> bits=<bitmapa>`; tisk běží mezi hladověními, takže P6 udrží plné pokrytí a před výpisem si obnoví zásobník (`ld sp,0`). Ověřeno v emulátoru: na zdravé RAM všech 16 cyklů `bits=00`, injekce 1bitové vady (poke po hladovění) se projeví na správném řádku (`bits=01`) a v `IXL`; NMI během P0–P5 i po P6 restartuje.

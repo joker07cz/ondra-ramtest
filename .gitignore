@@ -3,3 +3,6 @@ tools/
 
 # Build výstupy
 build/
+
+# Dokumentace Ondry
+ondra_doc/
