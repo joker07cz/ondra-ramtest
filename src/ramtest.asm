@@ -31,11 +31,36 @@ STACK_BLOCK_START EQU 0FFC0H
 STACK_BLOCK_SIZE  EQU 64
 STACK_BLOCK_END   EQU STACK_BLOCK_START + STACK_BLOCK_SIZE - 1
 
+; Faze 0 testuje nejen zasobnikovy blok (FFC0-FFFF), ale i jeho fyzicke
+; sousedy, aby fyzicky checkerboard mel spravny vzor i v okoli. Sousedi
+; zasobniku v DRAM matici: col-1 = FBC0-FBFF (-0x400). Souvisly rozsah
+; FBC0-FFFF (= 0x440 = 1088 B) pokryje zasobnik i vsechny jeho sousedy.
+P0_START EQU 0FBC0H     ; FBC0H .. FFFFH (konec = 0FFFFH)
+
 RELOC_DST  EQU 0C000H
 HIGH_START EQU 04000H
 HIGH_END   EQU 0FFBFH   ; horni hranice faze 1 (FFC0-FFFF = zasobnikovy blok)
 LOW_START  EQU 00000H
 LOW_END    EQU 0BFFFH
+
+; ============================================================
+; Spolecna makra (vzdy, i bez SERIAL)
+; ============================================================
+
+; CHECKER_PATTERN: HL=adresa -> A = 00H/FFH podle fyzicke sachovnice A5^A10.
+; A5 = LSB radkove adresy DRAM (bit5 v L), A10 = LSB sloupcove (bit2 v H).
+; Fyzicky sousedni bunka (radek+-1 nebo sloupec+-1) ma vzdy opacnou hodnotu.
+; Nici jen A a priznaky; HL, BC, DE zachovany — funguje i bezzasobnikove.
+    MACRO CHECKER_PATTERN
+        ld   a,h
+        add  a,a
+        add  a,a
+        add  a,a            ; bit2(H)=A10 -> bit5
+        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+        and  020H           ; izoluj bit5 -> 000H / 020H
+        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+        sbc  a,a            ; carry? 0FFH : 000H
+    ENDM
 
 ; ============================================================
 ; Casovaci konstanty (2 MHz, VEN=0, 9600 Bd 8N2) — jen pro SERIAL
@@ -125,25 +150,83 @@ Nstop EQU 26
 
 reset:
         di
-        ld   a,CTRL_ROM
-        out  (PORT3),a
+    IFDEF RETENTION
+        ld   iy,0           ; NMI dispatch (0 = restart testu) — viz nmi nize
+    ENDIF
         ld   a,PORT10_IDLE
         out  (PORT10),a
+
+        ; Inicializace 8253 (D33=H-citac, D34=V-citac).
+        ; D33 cte A8-A15 (= reg A = HOR hodnota), D34 cte A0-A7 rotovane
+        ; doleva o 1 bit (proto port = ROR(VER,1)). Kazdy IN spusti zapis.
+        ; PORT3 bity 4-5 (SA0/SA1) vybiraji registr 8253.
+
+        ; Ricici slova (SA0=SA1=1 -> ridici registr 8253)
+        ld   a,030H
+        out  (PORT3),a
+        ld   a,014H         ; H-CTR0: SC=00, RW=01(LSB), mod 2 (delka linky)
+        in   a,(009H)       ; V-CTR0: 0x12 -> ROR=0x09, mod 1 LSB (linky 0..255)
+        ld   a,07AH         ; H-CTR1: SC=01, RW=11(16b), mod 5 (H-sync start)
+        in   a,(03DH)       ; V-CTR1: 0x7A -> ROR=0x3D, mod 5 16b (V-sync start)
+        ld   a,0B2H         ; H-CTR2: SC=10, RW=11(16b), mod 1 (pocet znaku)
+        in   a,(05AH)       ; V-CTR2: 0xB4 -> ROR=0x5A, mod 2 16b (pocet radku)
+
+        ; Hodnoty CTR0 (SA0=SA1=0 -> CTR0)
+        xor  a
+        out  (PORT3),a
+        ld   a,64           ; H-CTR0 = 64 (delka H-linky)
+        in   a,(0FFH)       ; V-CTR0 = 255 -> ROR(0xFF,1)=0xFF
+
+        ; CTR1 hodnoty LSB+MSB (SA0=1, SA1=0 -> CTR1)
+        ld   a,010H
+        out  (PORT3),a
+        ld   a,47           ; H-CTR1 LSB = 47 (H-sync start)
+        in   a,(008H)       ; V-CTR1 LSB = 16 (272 mod 256) -> ROR=0x08
+        xor  a              ; H-CTR1 MSB = 0
+        in   a,(080H)       ; V-CTR1 MSB = 1 -> ROR(1)=0x80
+
+        ; CTR2 hodnoty LSB+MSB (SA0=0, SA1=1 -> CTR2)
+        ld   a,020H
+        out  (PORT3),a
+        ld   a,41           ; H-CTR2 LSB = 41 (40 znaku)
+        in   a,(01CH)       ; V-CTR2 LSB = 56 (312 mod 256) -> ROR=0x1C
+        xor  a              ; H-CTR2 MSB = 0
+        in   a,(080H)       ; V-CTR2 MSB = 1 -> ROR(1)=0x80
+
+        ; Obnov PORT3 = CTRL_ROM = 0
+        xor  a
+        out  (PORT3),a
         jp   phase0
 
         DEFS 0066H-$,0  ; vyplneni do NMI vektoru
 
-; NMI vektor — restart celeho testu.
         ORG  0066H
-nmi:    xor  a
+    IFDEF RETENTION
+; NMI vektor — dispatch pres IY: 0 = restart testu, p6_retention = retencni test.
+; Nejdriv zhasne LED+zvuk (PORT10), obnovi ROM (MP1=0), pak JP (IY).
+nmi:    ld   a,PORT10_IDLE         ; LED off, zvuk off (zustaly by z blink_diag)
+        out  (PORT10),a
+        xor  a                      ; CTRL_ROM = 0
+        out  (PORT3),a
+        jp   (iy)
+    ELSE
+; NMI vektor — restart celeho testu.
+nmi:    ld   a,PORT10_IDLE
+        out  (PORT10),a
+        xor  a
         out  (PORT3),a
         jp   0000H
+    ENDIF
 
 ; ============================================================
-; Faze 0 — test STACK_BLOCK (FFC0H-FFFFH), ciste v registrech
+; Faze 0 — test FBC0H-FFFFH (zasobnikovy blok + fyzicti sousede), v registrech
 ;
 ; Cely kod bezi pouze v registrech — zadny PUSH, POP, CALL ani RET.
-; Pouziva redukovanou sadu (checkerboard + March C-).
+; Pouziva redukovanou sadu: fyzicky checkerboard (A5^A10) + March C-.
+; Rozsah FBC0-FFFF (1088 B) zajisti, ze i fyzicti sousede zasobniku maji
+; spravny vzor (jinak by checkerboard u okraje bloku coupling neodhalil).
+; Smycky pres >256 B: vzestupne pres preteceni HL na 0000H, sestupne pres
+; 16bit citac v DE (C zustava pro p0_fail, makro CHECKER_PATTERN nici jen A).
 ; Chyba: [SERIAL: vypis] → blink_diag
 ; OK:    nastavi SP=0000H a prejde do faze 1
 ; ============================================================
@@ -160,126 +243,124 @@ phase0_p0hdr:
     ENDIF
 
 phase0_tests:
-        ; --- P1a: checkerboard 55H/AAH dle parity adresy ---
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ; --- Fyzicky checkerboard A5^A10 (00H/FFH) ---
+        ld   hl,P0_START
 p0_cb1_w:
-        ld   a,l
-        and  01H
-        ld   a,055H
-        jr   z,p0_cb1_we
-        ld   a,0AAH
-p0_cb1_we:
+        CHECKER_PATTERN
         ld   (hl),a
         inc  hl
-        djnz p0_cb1_w
+        ld   a,h
+        or   l
+        jr   nz,p0_cb1_w        ; az HL pretece na 0000H (za FFFFH)
 
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_cb1_v:
-        ld   a,l
-        and  01H
-        ld   c,055H
-        jr   z,p0_cb1_ve
-        ld   c,0AAH
-p0_cb1_ve:
+        CHECKER_PATTERN
+        ld   c,a                ; C = ocekavana hodnota
         ld   a,(hl)
         cp   c
         jp   nz,p0_fail
         inc  hl
-        djnz p0_cb1_v
+        ld   a,h
+        or   l
+        jr   nz,p0_cb1_v
 
-        ; --- P1b: checkerboard AAH/55H (invers) ---
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ; --- Invertovany checkerboard ---
+        ld   hl,P0_START
 p0_cb2_w:
-        ld   a,l
-        and  01H
-        ld   a,0AAH
-        jr   z,p0_cb2_we
-        ld   a,055H
-p0_cb2_we:
+        CHECKER_PATTERN
+        cpl
         ld   (hl),a
         inc  hl
-        djnz p0_cb2_w
+        ld   a,h
+        or   l
+        jr   nz,p0_cb2_w
 
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_cb2_v:
-        ld   a,l
-        and  01H
-        ld   c,0AAH
-        jr   z,p0_cb2_ve
-        ld   c,055H
-p0_cb2_ve:
+        CHECKER_PATTERN
+        cpl
+        ld   c,a
         ld   a,(hl)
         cp   c
         jp   nz,p0_fail
         inc  hl
-        djnz p0_cb2_v
+        ld   a,h
+        or   l
+        jr   nz,p0_cb2_v
 
         ; --- Kratky March C- (6 prvku, 0=00H, 1=FFH) ---
 
         ; E1: (w0) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m1:  ld   (hl),000H
         inc  hl
-        djnz p0_m1
+        ld   a,h
+        or   l
+        jr   nz,p0_m1
 
         ; E2: (r0,w1) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m2:  ld   a,(hl)
         or   a
         ld   c,000H
         jp   nz,p0_fail
         ld   (hl),0FFH
         inc  hl
-        djnz p0_m2
+        ld   a,h
+        or   l
+        jr   nz,p0_m2
 
         ; E3: (r1,w0) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m3:  ld   a,(hl)
         cp   0FFH
         ld   c,0FFH
         jp   nz,p0_fail
         ld   (hl),000H
         inc  hl
-        djnz p0_m3
+        ld   a,h
+        or   l
+        jr   nz,p0_m3
 
-        ; E4: (r0,w1) sestupne
-        ld   hl,STACK_BLOCK_END
-        ld   b,STACK_BLOCK_SIZE
+        ; E4: (r0,w1) sestupne — citac v DE (HL klesa od FFFFH)
+        ld   hl,0FFFFH
+        ld   de,0FFFFH - P0_START + 1
 p0_m4:  ld   a,(hl)
         or   a
         ld   c,000H
         jp   nz,p0_fail
         ld   (hl),0FFH
         dec  hl
-        djnz p0_m4
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,p0_m4
 
         ; E5: (r1,w0) sestupne
-        ld   hl,STACK_BLOCK_END
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,0FFFFH
+        ld   de,0FFFFH - P0_START + 1
 p0_m5:  ld   a,(hl)
         cp   0FFH
         ld   c,0FFH
         jp   nz,p0_fail
         ld   (hl),000H
         dec  hl
-        djnz p0_m5
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,p0_m5
 
         ; E6: (r0) vzestupne
-        ld   hl,STACK_BLOCK_START
-        ld   b,STACK_BLOCK_SIZE
+        ld   hl,P0_START
 p0_m6:  ld   a,(hl)
         or   a
         ld   c,000H
         jp   nz,p0_fail
         inc  hl
-        djnz p0_m6
+        ld   a,h
+        or   l
+        jr   nz,p0_m6
 
         ; === Faze 0 OK: nastav zasobnik ===
     IFDEF SERIAL
@@ -425,6 +506,212 @@ blink_diag_d2i:
         jr   blink_diag_outer
 
 ; ============================================================
+; P6 — Retencni test DRAM (R-starvation). Jen s prepinacem RETENTION.
+;
+; Spousti se RUCNE pres NMI az PO zobrazeni vysledku P0-P5 (blink_diag).
+; Bezi z ROM, VEN=0, BEZZASOBNIKOVE. Zamerne nici RAM, proto nesmi byt
+; soucasti retezce P0-P5.
+;
+; Princip (viz docs/dram_fault_models.md sekce 5): zapis vzor -> "vyhladov"
+; refresh registr R po dobu T (drzime R pevne -> regeneruje jen ~6 radku,
+; zbytek matice ztraci naboj) -> precti zpet. Bunky, ktere do T ztratily
+; obsah, jsou retencne slabe.
+;
+; Matice 16 cyklu = vzor {00,FF} x starve_val {0,64} x perioda {2,16 ms}
+; x region {4000-FFFF, 0000-3FFF}. Dva starve_val pokryji vsech 128 radku
+; (kazdy prubeh hladovi vse krome SV..SV+5). Chyby ze vsech -> IXL -> blink_diag.
+;
+; Region 0000-3FFF je pri MP1=0 prekryt ROM, proto pres stub zkopirovany do
+; 8000H, ktery prepne MP1=1, provede fill/compare a vrati se do ROM.
+; Pozn.: hladoveni bezi z ROM (MP1=0), do 0000-3FFF nikdo nesaha a stub nebezi
+; -> starvace 0000-3FFF je cista a uplna (stejne jako 4000-FFFF). compare-stub
+; bezi az PO hladoveni, takze probehle hladoveni nijak nezkresluje. NMI behem
+; kratkych oken MP1=1 muze spadnout (akceptovany kompromis).
+; ============================================================
+
+    IFDEF RETENTION
+
+P6_SV0      EQU 0           ; starve pass 1: R drzi radky 0..5
+P6_SV1      EQU 64          ; starve pass 2: R drzi radky 64..69 (kryje slepe misto)
+P6_CNT_2MS  EQU 103         ; ~2 ms  (39 T/iter @ 2 MHz) — kontrola katalogove spec
+P6_CNT_16MS EQU 821         ; ~16 ms — realny worst-case Ondry (VEN=1, jednou/snimek)
+P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
+
+; P6_HIGH: jeden cyklus pro region 4000-FFFF (cely z ROM).
+; SERIAL: announce radku, po teste re-arm SP a tisk chybnych bitu cyklu (B).
+    MACRO P6_HIGH patt, sv, cnt, tstr
+    IFDEF SERIAL
+        ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
+        call SENDSTR
+        ld   a,patt
+        call SENDHEX8
+        ld   de,MSG_P6_SV           ; " SV"
+        call SENDSTR
+        ld   a,sv
+        call SENDHEX8
+        ld   de,tstr                ; " 02ms" / " 16ms"
+        call SENDSTR
+    ENDIF
+        ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
+        ld   c,patt
+.f:     ld   (hl),c
+        inc  hl
+        ld   a,h
+        or   l
+        jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+        ld   c,sv                   ; --- starve ---
+        ld   de,cnt
+.s:     ld   a,c
+        ld   r,a
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,.s
+        ld   hl,HIGH_START          ; compare 4000-FFFF
+        ld   c,patt
+        ld   b,0                    ; B = chybne bity tohoto cyklu
+.c:     ld   a,(hl)
+        xor  c                      ; chybne bity bajtu (0 = OK)
+        or   b
+        ld   b,a                    ; B |= chybne bity
+        inc  hl
+        ld   a,h
+        or   l
+        jr   nz,.c
+        ld   a,ixl                  ; akumuluj cyklus do IXL
+        or   b
+        ld   ixl,a
+    IFDEF SERIAL
+        ld   sp,0000H               ; re-arm zasobniku (FFC0-FFFF prepsano fillem)
+        ld   de,MSG_P6_BITS         ; " bits="
+        call SENDSTR
+        ld   a,b
+        call SENDHEX8
+        call SENDCRLF
+    ENDIF
+    ENDM
+
+; P6_LOW: jeden cyklus pro region 0000-3FFF (pres stub na 8000H, MP1=1).
+; cmpstub vraci chybne bity cyklu v B; SERIAL announce + tisk jako P6_HIGH.
+    MACRO P6_LOW patt, sv, cnt, tstr
+    IFDEF SERIAL
+        ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
+        call SENDSTR
+        ld   a,patt
+        call SENDHEX8
+        ld   de,MSG_P6_SV           ; " SV"
+        call SENDSTR
+        ld   a,sv
+        call SENDHEX8
+        ld   de,tstr                ; " 02ms" / " 16ms"
+        call SENDSTR
+    ENDIF
+        ld   hl,p6_fillstub         ; fill-stub -> 8000H
+        ld   de,P6_STUB
+        ld   bc,p6_fillstub_end-p6_fillstub
+        ldir
+        ld   c,patt                 ; C=vzor, DE=navrat do ROM
+        ld   de,.r1
+        jp   P6_STUB
+.r1:    ld   c,sv                   ; --- starve (z ROM, MP1=0) ---
+        ld   de,cnt
+.s:     ld   a,c
+        ld   r,a
+        dec  de
+        ld   a,d
+        or   e
+        jr   nz,.s
+        ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
+        ld   de,P6_STUB
+        ld   bc,p6_cmpstub_end-p6_cmpstub
+        ldir
+        ld   c,patt
+        ld   de,.r2
+        jp   P6_STUB
+.r2:    ld   a,ixl                  ; cmpstub vratil chybne bity cyklu v B -> IXL
+        or   b
+        ld   ixl,a
+    IFDEF SERIAL
+        ld   sp,0000H               ; re-arm zasobniku
+        ld   de,MSG_P6_BITS         ; " bits="
+        call SENDSTR
+        ld   a,b
+        call SENDHEX8
+        call SENDCRLF
+    ENDIF
+    ENDM
+
+p6_retention:
+        ld   iy,0                   ; dalsi NMI (i behem retence) = kompletni restart
+        ld   ix,0                   ; IXL = akumulator chybnych bitu (IXH nepouzit)
+    IFDEF SERIAL
+        ld   sp,0000H               ; zasobnik pro tisk (vrchol RAM)
+        ld   de,MSG_P6_BANNER
+        call SENDSTR
+    ENDIF
+
+        P6_HIGH 000H, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 000H, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_HIGH 000H, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 000H, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  000H, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  000H, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  000H, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  000H, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+        P6_HIGH 0FFH, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 0FFH, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_HIGH 0FFH, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_HIGH 0FFH, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  0FFH, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  0FFH, P6_SV0, P6_CNT_16MS, MSG_P6_T16
+        P6_LOW  0FFH, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
+        P6_LOW  0FFH, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+
+        ld   a,ixl                  ; vysledek (bitmapa retencne slabych cipu)
+        jp   blink_diag             ; ROM rutina; nikdy nevrati
+
+; --- Stuby pro region 0000-3FFF (kopiruji se do 8000H) ---
+; Position-independent (jen jr / registrove skoky). Vstup: C=vzor, DE=navrat v ROM.
+; fillstub nici A,HL; cmpstub nici A,HL a vraci chybne bity cyklu v B (IXL nechava).
+; Oba zachovavaji C,DE,IXH,IY.
+
+p6_fillstub:
+        ld   a,CTRL_RAM             ; MP1=1: cele 0000-FFFF = RAM
+        out  (PORT3),a
+        ld   hl,00000H
+.fs:    ld   (hl),c                 ; fill 0000-3FFF vzorem
+        inc  hl
+        ld   a,h
+        cp   040H
+        jr   c,.fs
+        ld   a,CTRL_ROM             ; MP1=0: ROM zpet na 0000-3FFF
+        out  (PORT3),a
+        ex   de,hl
+        jp   (hl)                   ; navrat do ROM
+p6_fillstub_end:
+
+p6_cmpstub:
+        ld   a,CTRL_RAM
+        out  (PORT3),a
+        ld   b,0                    ; B = chybne bity tohoto cyklu (LDIR ho prepsal)
+        ld   hl,00000H
+.cs:    ld   a,(hl)                 ; compare 0000-3FFF
+        xor  c                      ; chybne bity bajtu
+        or   b
+        ld   b,a                    ; B |= chybne bity
+        inc  hl
+        ld   a,h
+        cp   040H
+        jr   c,.cs
+        ld   a,CTRL_ROM
+        out  (PORT3),a
+        ex   de,hl
+        jp   (hl)
+p6_cmpstub_end:
+
+    ENDIF   ; RETENTION
+
+; ============================================================
 ; Seriove rutiny — BEZZASOBNIKOVE (faze 0)
 ;
 ; Pouzivaji "continuation-passing" styl: volajici ulozi adresu
@@ -567,6 +854,9 @@ ERR_SHOWN EQU STACK_BLOCK_START + 5   ; FFC5H — 1 B, pocet vypsanych radku (ma
     ENDIF
 
 phase1:
+    IFDEF RETENTION
+        ld   iy,0           ; po fazi 0 (kde SERIAL prechodne pouziva IY) zpet na restart
+    ENDIF
         xor  a
         ld   (ERR_BITS),a
     IFDEF SERIAL
@@ -702,19 +992,19 @@ SEND_ERR_LINE:
     ENDIF
 
 ; ============================================================
-; P1: Checkerboard — 55/AA dle parity adresy + invers
+; P1: Fyzicky checkerboard (A5^A10) — 00H/FFH dle fyzicke parity + invers
+;
+; Kazda bunka cela 0 nebo cela 1; fyzicky sousedni bunka (DRAM radek/sloupec
+; +-1) ma vzdy opacnou hodnotu. Kazdy z 8 cipu vidi vlastni sachovnici.
 ; ============================================================
 
 P1_TEST:
         call PASS_INIT
 
+        ; --- prubeh 1: zapis vzoru, overeni ---
         ld   hl,HIGH_START
-.w1:    ld   a,l
-        and  01H
-        ld   a,055H
-        jr   z,.e1
-        ld   a,0AAH
-.e1:    ld   (hl),a
+.w1:    CHECKER_PATTERN
+        ld   (hl),a
         inc  hl
         ld   a,h
         cp   0FFH
@@ -724,12 +1014,9 @@ P1_TEST:
         jr   c,.w1
 
         ld   hl,HIGH_START
-.v1:    ld   a,l
-        and  01H
-        ld   c,055H
-        jr   z,.e2
-        ld   c,0AAH
-.e2:    ld   a,(hl)
+.v1:    CHECKER_PATTERN
+        ld   c,a            ; ocekavana hodnota
+        ld   a,(hl)
         cp   c
         jr   z,.ok1
         ld   d,c
@@ -743,13 +1030,11 @@ P1_TEST:
         cp   STACK_BLOCK_START & 0FFH
         jr   c,.v1
 
+        ; --- prubeh 2: invertovany vzor, overeni ---
         ld   hl,HIGH_START
-.w2:    ld   a,l
-        and  01H
-        ld   a,0AAH
-        jr   z,.e3
-        ld   a,055H
-.e3:    ld   (hl),a
+.w2:    CHECKER_PATTERN
+        cpl
+        ld   (hl),a
         inc  hl
         ld   a,h
         cp   0FFH
@@ -759,12 +1044,10 @@ P1_TEST:
         jr   c,.w2
 
         ld   hl,HIGH_START
-.v2:    ld   a,l
-        and  01H
-        ld   c,0AAH
-        jr   z,.e4
-        ld   c,055H
-.e4:    ld   a,(hl)
+.v2:    CHECKER_PATTERN
+        cpl
+        ld   c,a            ; ocekavana hodnota (invertovana)
+        ld   a,(hl)
         cp   c
         jr   z,.ok2
         ld   d,c
@@ -1080,6 +1363,58 @@ P5_TEST:
         pop  bc
         djnz .bg
 
+        ; --- 5. pruchod: fyzicky checkerboard A5^A10 (moving inversions) ---
+        ; Pozadi P = CHECKER_PATTERN(adresa) misto konstanty. V *ok vetvich
+        ; se P prepocita z HL (SEND_ERR_LINE zachova HL), aby to bylo korektni
+        ; i po chybe. Makro nici jen A; C drzi ocekavanou hodnotu pro chybu.
+        ld   hl,HIGH_START          ; fill P
+.cfill: CHECKER_PATTERN
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.cfill
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.cfill
+
+        ld   hl,HIGH_START          ; asc(rP, w!P)
+.cfwd:  CHECKER_PATTERN
+        ld   c,a                    ; C = P = ocekavana
+        ld   a,(hl)
+        cp   c
+        jr   z,.cfwdok
+        ld   d,c
+        ld   e,a
+        call SEND_ERR_LINE
+.cfwdok: CHECKER_PATTERN            ; prepocti P (HL zachovano)
+        cpl                         ; !P
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0FFH
+        jr   c,.cfwd
+        ld   a,l
+        cp   STACK_BLOCK_START & 0FFH
+        jr   c,.cfwd
+
+        ld   hl,HIGH_END            ; desc(r!P, wP)
+.cbwd:  CHECKER_PATTERN
+        cpl
+        ld   c,a                    ; C = !P = ocekavana
+        ld   a,(hl)
+        cp   c
+        jr   z,.cbwdok
+        ld   d,c
+        ld   e,a
+        call SEND_ERR_LINE
+.cbwdok: CHECKER_PATTERN            ; prepocti P
+        ld   (hl),a                 ; zapis P
+        dec  hl
+        ld   a,h
+        cp   HIGH_START>>8
+        jr   nc,.cbwd
+
         call PASS_DONE
         ret
 
@@ -1100,6 +1435,9 @@ RELOC_SRC:
         DISP RELOC_DST
 
 p2_start:
+    IFDEF RETENTION
+        ld   iy,0                   ; NMI behem faze 2 = restart
+    ENDIF
         ld   a,CTRL_RAM
         out  (PORT3),a              ; MP1=1: ROM odpojena, dolni RAM aktivni
 
@@ -1156,6 +1494,9 @@ p2_halt:
     ENDIF
         ld   a,CTRL_ROM
         out  (PORT3),a              ; MP1=0: ROM zpet na 0000H-3FFFH
+    IFDEF RETENTION
+        ld   iy,p6_retention        ; od ted NMI z blink_diag spusti retencni test
+    ENDIF
         ld   a,(ERR_BITS)
         jp   blink_diag             ; ROM rutina; nikdy nevrati
 
@@ -1164,14 +1505,11 @@ p2_halt:
 p2_P1_TEST:
         call p2_PASS_INIT
 
+        ; --- prubeh 1: zapis vzoru, overeni ---
         ld   hl,LOW_START
         ld   bc,0C000H
-.w1:    ld   a,l
-        and  01H
-        ld   a,055H
-        jr   z,.e1
-        ld   a,0AAH
-.e1:    ld   (hl),a
+.w1:    CHECKER_PATTERN
+        ld   (hl),a
         inc  hl
         dec  bc
         ld   a,b
@@ -1180,12 +1518,9 @@ p2_P1_TEST:
 
         ld   hl,LOW_START
         ld   bc,0C000H
-.v1:    ld   a,l
-        and  01H
-        ld   d,055H
-        jr   z,.e2
-        ld   d,0AAH
-.e2:    ld   a,(hl)
+.v1:    CHECKER_PATTERN
+        ld   d,a            ; ocekavana hodnota
+        ld   a,(hl)
         cp   d
         jr   z,.ok1
         ld   e,a
@@ -1196,14 +1531,12 @@ p2_P1_TEST:
         or   c
         jr   nz,.v1
 
+        ; --- prubeh 2: invertovany vzor, overeni ---
         ld   hl,LOW_START
         ld   bc,0C000H
-.w2:    ld   a,l
-        and  01H
-        ld   a,0AAH
-        jr   z,.e3
-        ld   a,055H
-.e3:    ld   (hl),a
+.w2:    CHECKER_PATTERN
+        cpl
+        ld   (hl),a
         inc  hl
         dec  bc
         ld   a,b
@@ -1212,12 +1545,10 @@ p2_P1_TEST:
 
         ld   hl,LOW_START
         ld   bc,0C000H
-.v2:    ld   a,l
-        and  01H
-        ld   d,0AAH
-        jr   z,.e4
-        ld   d,055H
-.e4:    ld   a,(hl)
+.v2:    CHECKER_PATTERN
+        cpl
+        ld   d,a            ; ocekavana hodnota (invertovana)
+        ld   a,(hl)
         cp   d
         jr   z,.ok2
         ld   e,a
@@ -1516,6 +1847,53 @@ p2_P5_TEST:
         pop  bc
         djnz .bg
 
+        ; --- 5. pruchod: fyzicky checkerboard A5^A10 (moving inversions) ---
+        ; Meze pres HL+A (uvolni BC), pozadi P = CHECKER_PATTERN(adresa),
+        ; v *ok vetvich prepocteno z HL (p2_SEND_ERR_LINE zachova HL). Makro nici A.
+        ld   hl,LOW_START           ; fill P
+.cfill: CHECKER_PATTERN
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0C0H                   ; LOW_END+1 = C000H
+        jr   c,.cfill
+
+        ld   hl,LOW_START           ; asc(rP, w!P)
+.cfwd:  CHECKER_PATTERN
+        ld   c,a
+        ld   a,(hl)
+        cp   c
+        jr   z,.cfwdok
+        ld   d,c
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.cfwdok: CHECKER_PATTERN            ; prepocti P (HL zachovano)
+        cpl
+        ld   (hl),a
+        inc  hl
+        ld   a,h
+        cp   0C0H
+        jr   c,.cfwd
+
+        ld   hl,LOW_END             ; desc(r!P, wP)
+.cbwd:  CHECKER_PATTERN
+        cpl
+        ld   c,a
+        ld   a,(hl)
+        cp   c
+        jr   z,.cbwdok
+        ld   d,c
+        ld   e,a
+        call p2_SEND_ERR_LINE
+.cbwdok: CHECKER_PATTERN            ; prepocti P
+        ld   (hl),a
+        ld   a,h
+        or   l
+        jr   z,.cp5done             ; zpracovano 0000H, konec
+        dec  hl
+        jr   .cbwd
+.cp5done:
+
         call p2_PASS_DONE
         ret
 
@@ -1557,9 +1935,10 @@ p2_PASS_DONE:
     ENDIF   ; SERIAL
 
 ; Nainstaluje NMI handler do RAM na adresu 0066H.
-; Handler: XOR A / OUT (PORT3),A / JP 0000H (6 bajtu).
-; Po OUT (MP1=0) uz CPU cte bajty z ROM — ale ROM ma na 0066H identicky kod
-; (stejny XOR A / OUT / JP 0000H), takze JP 0000H se provede spravne z ROM.
+; Handler: LD A,0FH / OUT (0AH),A / XOR A / OUT (03H),A / JP 0000H  (bez RETENTION, 10 bajtu)
+;          LD A,0FH / OUT (0AH),A / XOR A / OUT (03H),A / JP (IY)   (s RETENTION, 9 bajtu)
+; Po OUT (MP1=0) uz CPU cte bajty z ROM — ROM ma na 0066H identicky kod, takze
+; zaverecny skok (JP 0000H, resp. JP (IY)) se provede spravne i z ROM.
 ; Predpoklad: ROM handler na 0066H musi byt bajt-po-bajtu stejny jako p2_NMI_CODE.
 p2_install_nmi:
         push hl
@@ -1575,9 +1954,15 @@ p2_install_nmi:
         ret
 
 p2_NMI_CODE:
+        DB   03EH, PORT10_IDLE  ; LD A,PORT10_IDLE  (LED off, zvuk off)
+        DB   0D3H, PORT10       ; OUT (PORT10),A
         DB   0AFH               ; XOR A  (= CTRL_ROM = 0)
         DB   0D3H, PORT3        ; OUT (PORT3),A
+    IFDEF RETENTION
+        DB   0FDH, 0E9H         ; JP (IY) — bajt-identicke s ROM @0066H (RETENTION)
+    ELSE
         DB   0C3H, 00H, 00H     ; JP 0000H
+    ENDIF
 p2_NMI_CODE_END:
 
 ; p2_SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
@@ -1741,4 +2126,13 @@ MSG_P2:     DB "P2 Adresa 4000-FFBF",13,10,0
 MSG_P3:     DB "P3 March-C 4000-FFBF",13,10,0
 MSG_P4:     DB "P4 March-B 4000-FFBF",13,10,0
 MSG_P5:     DB "P5 MovInv 4000-FFBF",13,10,0
+    IFDEF RETENTION
+MSG_P6_BANNER: DB "P6 Retention DRAM",13,10,0
+MSG_P6R_HI:    DB "P6 4000-FFFF p",0
+MSG_P6R_LO:    DB "P6 0000-3FFF p",0
+MSG_P6_SV:     DB " SV",0
+MSG_P6_T2:     DB " 02ms",0
+MSG_P6_T16:    DB " 16ms",0
+MSG_P6_BITS:   DB " bits=",0
+    ENDIF
     ENDIF
