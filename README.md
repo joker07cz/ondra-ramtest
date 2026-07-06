@@ -52,7 +52,7 @@ Stisk NMI kdykoliv restartuje celý test od začátku.
 - **Fáze 0 a 1** (ROM na `0000–3FFF`): NMI handler je v ROM na adrese `0066H` — funguje vždy, i při chybovém `HALT` ve fázi 0.
 - **Fáze 2** (RAM na `0000–BFFF`): handler se instaluje do RAM na `0066H` před každým průchodem a obnovuje po jeho skončení. Funguje spolehlivě **mezi průchody** a **po finálním `HALT`**. Během aktivního průchodu ho test přepíše — NMI v tu chvíli nefunguje.
 - Handler nejprve nastaví `PORT10 = 0x0F` (LED off, zvuk off) — pokud NMI přišlo uprostřed `blink_diag`, stav LEDky/tónu se okamžitě zruší. Pak obnoví ROM režim (`MP1=0`) a skočí na cíl.
-- **Build s `RETENTION`:** NMI stisknutý **až po** zobrazení výsledků (`blink_diag`) nespustí restart, ale **retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)**. NMI kdykoli jindy — během P0–P5 i během/po P6 — restartuje normálně. Dispatch řeší registr `IY` (handler dělá `JP (IY)`): `0` = restart, adresa `p6_retention` = P6.
+- **Build s `RETENTION`:** NMI stisknutý **až po** zobrazení výsledků (`blink_diag`) nespustí restart, ale **retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)**. Každý další NMI po výsledcích posune sweep o krok výš (perioda ×2, clamp na `k=14`) — NMI se tedy stává „další krok". NMI **během P0–P5** restartuje normálně. Dispatch řeší registr `IY` (handler dělá `JP (IY)`): `0` = restart, adresa `p6_retention` = P6; krok drží `IXH`.
 
 ## Testovací algoritmy
 
@@ -125,17 +125,35 @@ Doplňkový průchod pokrývající **data-retention faults** (DRF) — slábnou
 
 Refresh nejde zastavit, ale jde *přesměrovat*: smyčka `ld r,a` drží `R` na pevné hodnotě `SV`, takže se obnovuje jen ~6 řádků `SV..SV+5` a zbytek matice po dobu `T` hladoví (ztrácí náboj). Pak se paměť přečte zpět — buňky, které do `T` ztratily obsah, jsou retenčně slabé. Hladovění běží **z ROM** (`MP1=0`), aby instrukční fetch neobnovoval testované řádky.
 
-### Proč se testuje i 16 ms
+### Referenční periody: 2 ms a 16 ms
 
-К565РУ5Г má katalogovou retenci 2 ms. Na Ondrovi ale při zobrazení (VEN=1) drží video-DMA sběrnici přes celé viditelné pole a CPU — tedy i `R` — běží jen ve vertikálním zatemnění; každý řádek matice se tak reálně obnoví **jen jednou za snímek ≈ 16 ms**. Čip, který vydrží 2 ms, ale ne 16 ms, je v Ondrovi fakticky vadný, i když je „v katalogu". P6 proto testuje obě periody. (Odvozeno ze schématu: BUSRQ ← D24F ← D37.QA, bez horizontálního členu — podrobně [docs/dram_fault_models.md](docs/dram_fault_models.md) §5.)
+К565РУ5Г má katalogovou retenci 2 ms. Na Ondrovi ale při zobrazení (VEN=1) drží video-DMA sběrnici přes celé viditelné pole a CPU — tedy i `R` — běží jen ve vertikálním zatemnění; každý řádek matice se tak reálně obnoví **jen jednou za snímek ≈ 16 ms**. Čip, který vydrží 2 ms, ale ne 16 ms, je v Ondrovi fakticky vadný, i když je „v katalogu". (Odvozeno ze schématu: BUSRQ ← D24F ← D37.QA, bez horizontálního členu — podrobně [docs/dram_fault_models.md](docs/dram_fault_models.md) §5.) Zdravý čip drží obsah řádově sekundy, proto P6 dobu hladovění **postupně zdvojnásobuje** (viz sweep níže) a hledá skutečnou mez.
 
-### Matice 16 cyklů
+### Matice 8 cyklů (jeden krok sweepu)
 
-2 vzory `{00H, FFH}` × 2 starve-hodnoty `{0, 64}` × 2 periody `{2 ms, 16 ms}` × 2 regiony `{4000–FFFF, 0000–3FFF}`. Dvě starve-hodnoty pokryjí všech 128 řádků (každý průchod ponechá naživu jen `SV..SV+5`). Region `0000–3FFF` je při `MP1=0` překrytý ROM, proto se fill i compare provedou přes malý position-independent stub zkopírovaný do `8000H`, který na okamžik přepne `MP1=1`. Chybné bity ze všech cyklů se kumulují (OR) a předají do `blink_diag` stejně jako u P0–P5 — žlutě blikne vadný čip.
+Jeden běh P6 = 2 vzory `{00H, FFH}` × 2 starve-hodnoty `{0, 64}` × 2 regiony `{4000–FFFF, 0000–3FFF}` = **8 cyklů** při **jedné** periodě dané krokem `k` (perioda = 2 ms << k). Dvě starve-hodnoty pokryjí všech 128 řádků (každý průchod ponechá naživu jen `SV..SV+6`). Region `0000–3FFF` je při `MP1=0` překrytý ROM, proto se fill i compare provedou přes malý position-independent stub zkopírovaný do `8000H`, který na okamžik přepne `MP1=1`. Chybné bity ze všech cyklů se kumulují (OR) do `IXL` a předají do `blink_diag` — žlutě blikne vadný čip.
+
+### Exponenciální sweep (opakované NMI)
+
+Doba hladovění se řídí krokem `k` v registru `IXH` (přežije `blink_diag` i NMI). **První NMI po výsledcích P0–P5 spustí k=0 (2 ms); každý další NMI posune `k` o 1 (perioda ×2)** až po strop `k=14` (2 ms<<14 = 32,8 s), pak clamp (další NMI opakuje maximum).
+
+Delší časy zajišťuje **vnořený čítač**: vnější `HL = 2^k`, vnitřní `DE = 103` (~2 ms báze). Vnitřní `ld r,a` resetuje `R` každých 39 T, takže refresh okno zůstává 7 řádků nezávisle na délce běhu — proto se čas neprodlužuje delším tělem smyčky (to by okno rozšířilo a erodovalo hladovění).
+
+| Krok `k` | Perioda | Bliknutí | Krok `k` | Perioda | Bliknutí |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 0 | 2 ms | 1 | 5 | 64 ms | 6 |
+| 1 | 4 ms | 2 | 6 | 128 ms | 7 |
+| 2 | 8 ms | 3 | 9 | ~1 s | 10 |
+| 3 | 16 ms | 4 | 12 | ~8 s | 13 |
+| 4 | 32 ms | 5 | 14 | ~33 s | 15 |
+
+### LED indikace kroku
+
+Aby bylo poznat, kterou dobu hladovění `blink_diag` zrovna hlásí, předchází datovým bitům **hlavička: (k+1) záblesků obou LED naráz** (= log₂ periody v ms = pořadové číslo kroku). „Obě LED současně" je stav, který se v datové fázi (zelená *nebo* žlutá) nikdy neobjeví, takže je nezaměnitelný. Bez chyb i s chybami se hlavička ukazuje před každým cyklem 8 bitů. Pro P0–P5 (bez sweepu) se hlavička nezobrazuje.
 
 ### Spuštění
 
-P6 **záměrně ničí RAM**, proto není součástí řetězce P0–P5. Spouští se **ručně přes NMI až po** zobrazení výsledků (když už `blink_diag` bliká). Druhý NMI — během nebo po P6 — restartuje celý test. Bez přepínače `RETENTION` se P6 nepřeloží a NMI vždy jen restartuje.
+P6 **záměrně ničí RAM**, proto není součástí řetězce P0–P5. Spouští se **ručně přes NMI až po** zobrazení výsledků (když už `blink_diag` bliká); opakovaným NMI se šplhá sweepem výš. NMI **během** P0–P5 restartuje normálně. Bez přepínače `RETENTION` se P6 nepřeloží a NMI vždy jen restartuje.
 
 ### Sériový výstup *(se `SERIAL RETENTION`)*
 
@@ -143,20 +161,20 @@ Každý cyklus se oznámí a po proběhnutí vypíše nalezené chybné bity:
 
 ```
 P6 Retention DRAM
-P6 4000-FFFF p00 SV00 02ms bits=00
-P6 4000-FFFF p00 SV00 16ms bits=00
+P6 4000-FFFF p00 SV00 k=00 bits=00
+P6 4000-FFFF p00 SV40 k=00 bits=00
 ...
-P6 0000-3FFF pFF SV40 16ms bits=00
+P6 0000-3FFF pFF SV40 k=00 bits=00
 [→ blink_diag]
 ```
 
-`p` = vzor, `SV` = starve-hodnota registru `R`, `bits=` = bitmapa retenčně slabých čipů v daném cyklu (`00` = OK). Tisk běží jen *mezi* hladověními (kdy je zásobník platný), ne během nich — proto P6 zachová plné pokrytí včetně `FFC0–FFFF` a zásobník si před každým výpisem obnoví (`ld sp,0`).
+`p` = vzor, `SV` = starve-hodnota registru `R`, `k` = krok sweepu (perioda = 2 ms<<k), `bits=` = bitmapa retenčně slabých čipů v daném cyklu (`00` = OK). Tisk běží jen *mezi* hladověními (kdy je zásobník platný), ne během nich — proto P6 zachová plné pokrytí včetně `FFC0–FFFF` a zásobník si před každým výpisem obnoví (`ld sp,0`).
 
 ### Omezení
 
-- **Slepé řádky `SV..SV+5`** drží `R` během hladovění naživu — kryje je druhý průchod (`SV=0` a `SV=64`).
+- **Slepé řádky `SV..SV+6`** drží `R` během hladovění naživu — kryje je druhý průchod (`SV=0` a `SV=64`).
 - Retence je **teplotně závislá**, takže P6 je indikativní, ne absolutní (měkký verdikt).
-- Běh trvá **~25 s** (dominuje 16× fill+compare celého regionu, ne samo hladovění).
+- Doba běhu roste s krokem: dominuje 8× hladovění, tj. ~8×(2 ms<<k). U `k=0` jednotky sekund (fill+compare), u `k=14` ~4,5 min na jeden běh.
 
 ## Sériový výstup *(volitelné, `build.bat SERIAL`)*
 
@@ -206,8 +224,8 @@ Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*
 ```bat
 build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1807 B, vejde se do 2716
 build.bat SERIAL             ; + plný sériový výstup                     → ~2991 B, vyžaduje 2764
-build.bat RETENTION          ; + retenční průchod P6 (blink-only)        → ~2683 B, vyžaduje 2764
-build.bat SERIAL RETENTION   ; vše dohromady                            → ~4653 B, vyžaduje 2764
+build.bat RETENTION          ; + retenční sweep P6 (blink-only)          → ~2477 B, vyžaduje 2764
+build.bat SERIAL RETENTION   ; vše dohromady                            → ~4127 B, vyžaduje 2764
 ```
 
 Výstup: `build/ramtest.bin` — surový ROM image. Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). Lze kombinovat. P6 se do 2716 nevejde — vyžaduje 2764.
@@ -256,4 +274,4 @@ Implementační detail: pozadí `P` je adresně závislé, proto má 5. průchod
 
 ### ~~TODO-4: P6 — retenční test (R-starvation)~~ ✅ HOTOVO
 
-Implementováno pod přepínačem `RETENTION` (popis viz sekce [P6 výše](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)). Spouští se ručně přes NMI po zobrazení výsledků (dispatch přes `IY`/`JP (IY)`), 16 cyklů (vzor × starve-hodnota × perioda 2/16 ms × region), region `0000–3FFF` přes position-independent stub v `8000H` s přepnutím `MP1=1`. Chybné bity se kumulují do `IXL` a předají do `blink_diag`. Se `SERIAL` každý cyklus vypíše řádek `P6 <region> p<vzor> SV<sv> <T> bits=<bitmapa>`; tisk běží mezi hladověními, takže P6 udrží plné pokrytí a před výpisem si obnoví zásobník (`ld sp,0`). Ověřeno v emulátoru: na zdravé RAM všech 16 cyklů `bits=00`, injekce 1bitové vady (poke po hladovění) se projeví na správném řádku (`bits=01`) a v `IXL`; NMI během P0–P5 i po P6 restartuje. Časování starvation ověřeno měřením T-state čítače: 2ms smyčka = 4 020 T (2,010 ms @ 2 MHz), 16ms smyčka = 32 018 T (16,009 ms @ 2 MHz) — odchylka < 0,1 % od cíle. NMI handler rozšířen o reset `PORT10` (LED off, zvuk off) jako první instrukce — stav po `blink_diag` se okamžitě vymaže při stisku NMI.
+Implementováno pod přepínačem `RETENTION` (popis viz sekce [P6 výše](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention)). Spouští se ručně přes NMI po zobrazení výsledků (dispatch přes `IY`/`JP (IY)`); **exponenciální sweep** — každý běh 8 cyklů (vzor × starve-hodnota × region) při jedné periodě `2 ms<<k`, opakovaným NMI se `k` (v `IXH`) posouvá o 1 až po strop `k=14` (~32,8 s), pak clamp. Delší časy zajišťuje vnořený čítač (`HL=2^k` vnější × `DE=103` vnitřní), který drží refresh okno na 7 řádcích. Region `0000–3FFF` přes position-independent stub v `8000H` s přepnutím `MP1=1`. Chybné bity se kumulují do `IXL` a předají do `blink_diag`; **LED hlavička** = `(k+1)` záblesků obou LED naráz indikuje krok. Se `SERIAL` každý cyklus vypíše řádek `P6 <region> p<vzor> SV<sv> k=<krok> bits=<bitmapa>`; tisk běží mezi hladověními (plné pokrytí, `ld sp,0` před výpisem). Ověřeno v emulátoru (registry + T-state čítač): k=0 starve = 4 092 T (2,05 ms), k=1 = 8 153 T (4,08 ms, přesně 2×) → shift `2^k` funguje; `IXH` inkrementuje per-NMI, `IXL`=k+1 hlavička, clamp `cp 14 / jr nc`; injekce 1bitové vady (poke po hladovění) → `bits=01`, propaguje do `IXL` i bad_bits; hlavička zapisuje `0xAC` (obě LED). NMI handler navíc resetuje `PORT10` (LED off, zvuk off) jako první instrukce — stav po `blink_diag` se okamžitě vymaže při stisku NMI.

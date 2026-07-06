@@ -424,7 +424,45 @@ p0f_halt:
 
 blink_diag:
         ld   d,a                    ; D = bad_bits (po 8x RRCA = original)
+    IFDEF RETENTION
+        xor  a
+        ld   ixl,a                  ; P0-P5: IXL=0 -> zadna hlavicka (P6 skace na _outer s k+1)
+    ENDIF
 blink_diag_outer:
+    IFDEF RETENTION
+        ; --- hlavicka retencniho sweepu: (IXL)x obe LED naraz = poradove cislo kroku (k+1) ---
+        ; Obe LED soucasne = stav, ktery se v datove fazi (green XOR yellow) nikdy neobjevi.
+        ld   a,ixl
+        or   a
+        jr   z,blink_diag_nohdr     ; IXL=0 -> preskoc hlavicku (P0-P5)
+        ld   e,a                    ; E = pocet bliknuti (= k+1)
+blink_diag_hdr:
+        ld   a,P6_BOTH              ; obe LED on + ton 5
+        out  (PORT10),a
+        ld   bc,19231               ; ~0,25 s (26 T/iter)
+blink_diag_h1:
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,blink_diag_h1
+        ld   a,PORT10_IDLE
+        out  (PORT10),a
+        ld   bc,19231               ; ~0,25 s mezera
+blink_diag_h2:
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,blink_diag_h2
+        dec  e
+        jr   nz,blink_diag_hdr
+        ld   bc,38462               ; ~0,5 s oddelovac pred datovymi bity
+blink_diag_h3:
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,blink_diag_h3
+blink_diag_nohdr:
+    ENDIF
         ld   e,8                    ; E = pocitadlo bitu
 blink_diag_bit:
         ld   a,d
@@ -478,9 +516,15 @@ blink_diag_d2i:
 ; zbytek matice ztraci naboj) -> precti zpet. Bunky, ktere do T ztratily
 ; obsah, jsou retencne slabe.
 ;
-; Matice 16 cyklu = vzor {00,FF} x starve_val {0,64} x perioda {2,16 ms}
-; x region {4000-FFFF, 0000-3FFF}. Dva starve_val pokryji vsech 128 radku
-; (kazdy prubeh hladovi vse krome SV..SV+5). Chyby ze vsech -> IXL -> blink_diag.
+; Matice 8 cyklu = vzor {00,FF} x starve_val {0,64} x region {4000-FFFF, 0000-3FFF}
+; pri JEDNE periode dane krokem k (IXH). Perioda = 2 ms << k; kazdy dalsi NMI po
+; vysledcich k++ (clamp na P6_KMAX) -> exponencialni sweep doby hladoveni. Dva
+; starve_val pokryji vsech 128 radku (kazdy prubeh hladovi vse krome SV..SV+6).
+; Chyby ze vsech cyklu -> IXL -> blink_diag; k+1 hlavickovych bliknuti indikuje krok.
+;
+; Vnitrni starve smycka (ld r,a) resetuje R kazdych 39 T -> refresh okno zustava 7
+; radku i pro dlouhe periody; delka se rizne vnejsim citacem HL=2^k (nested), ne
+; prodlouzenim tela (to by okno rozsirilo).
 ;
 ; Region 0000-3FFF je pri MP1=0 prekryt ROM, proto pres stub zkopirovany do
 ; 8000H, ktery prepne MP1=1, provede fill/compare a vrati se do ROM.
@@ -492,15 +536,16 @@ blink_diag_d2i:
 
     IFDEF RETENTION
 
-P6_SV0      EQU 0           ; starve pass 1: R drzi radky 0..5
-P6_SV1      EQU 64          ; starve pass 2: R drzi radky 64..69 (kryje slepe misto)
-P6_CNT_2MS  EQU 103         ; ~2 ms  (39 T/iter @ 2 MHz) — kontrola katalogove spec
-P6_CNT_16MS EQU 821         ; ~16 ms — realny worst-case Ondry (VEN=1, jednou/snimek)
+P6_SV0      EQU 0           ; starve pass 1: R drzi radky 0..6
+P6_SV1      EQU 64          ; starve pass 2: R drzi radky 64..70 (kryje slepe misto)
+P6_INNER    EQU 103         ; vnitrni citac = ~2 ms baze (39 T/iter @ 2 MHz)
+P6_KMAX     EQU 14          ; strop sweepu: perioda 2 ms<<14 = 32,8 s (HL=2^14=16384)
 P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
+P6_BOTH     EQU 0ACH        ; hlavicka blink_diag: obe LED on + ton 5 (odlisny od 7/3)
 
 ; P6_HIGH: jeden cyklus pro region 4000-FFFF (cely z ROM).
 ; SERIAL: announce radku, po teste re-arm SP a tisk chybnych bitu cyklu (B).
-    MACRO P6_HIGH patt, sv, cnt, tstr
+    MACRO P6_HIGH patt, sv
     IFDEF SERIAL
         ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
         call SENDSTR
@@ -510,8 +555,10 @@ P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
         call SENDSTR
         ld   a,sv
         call SENDHEX8
-        ld   de,tstr                ; " 02ms" / " 16ms"
+        ld   de,MSG_P6_K            ; " k="
         call SENDSTR
+        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+        call SENDHEX8
     ENDIF
         ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
         ld   c,patt
@@ -520,14 +567,25 @@ P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
         ld   a,h
         or   l
         jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
-        ld   c,sv                   ; --- starve ---
-        ld   de,cnt
+        ld   c,sv                   ; --- starve (nested: HL=2^k vnejsi, DE=103 vnitrni) ---
+        ld   a,ixh                  ; A = k
+        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+        or   a
+        jr   z,.o                   ; k=0 -> HL=1
+.sh:    add  hl,hl
+        dec  a
+        jr   nz,.sh
+.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
 .s:     ld   a,c
         ld   r,a
         dec  de
         ld   a,d
         or   e
         jr   nz,.s
+        dec  hl                     ; vnejsi--
+        ld   a,h
+        or   l
+        jr   nz,.o
         ld   hl,HIGH_START          ; compare 4000-FFFF
         ld   c,patt
         ld   b,0                    ; B = chybne bity tohoto cyklu
@@ -554,7 +612,7 @@ P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
 
 ; P6_LOW: jeden cyklus pro region 0000-3FFF (pres stub na 8000H, MP1=1).
 ; cmpstub vraci chybne bity cyklu v B; SERIAL announce + tisk jako P6_HIGH.
-    MACRO P6_LOW patt, sv, cnt, tstr
+    MACRO P6_LOW patt, sv
     IFDEF SERIAL
         ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
         call SENDSTR
@@ -564,8 +622,10 @@ P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
         call SENDSTR
         ld   a,sv
         call SENDHEX8
-        ld   de,tstr                ; " 02ms" / " 16ms"
+        ld   de,MSG_P6_K            ; " k="
         call SENDSTR
+        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+        call SENDHEX8
     ENDIF
         ld   hl,p6_fillstub         ; fill-stub -> 8000H
         ld   de,P6_STUB
@@ -574,14 +634,25 @@ P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
         ld   c,patt                 ; C=vzor, DE=navrat do ROM
         ld   de,.r1
         jp   P6_STUB
-.r1:    ld   c,sv                   ; --- starve (z ROM, MP1=0) ---
-        ld   de,cnt
+.r1:    ld   c,sv                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
+        ld   a,ixh                  ; A = k
+        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+        or   a
+        jr   z,.o                   ; k=0 -> HL=1
+.sh:    add  hl,hl
+        dec  a
+        jr   nz,.sh
+.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
 .s:     ld   a,c
         ld   r,a
         dec  de
         ld   a,d
         or   e
         jr   nz,.s
+        dec  hl                     ; vnejsi--
+        ld   a,h
+        or   l
+        jr   nz,.o
         ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
         ld   de,P6_STUB
         ld   bc,p6_cmpstub_end-p6_cmpstub
@@ -603,33 +674,37 @@ P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
     ENDM
 
 p6_retention:
-        ld   iy,0                   ; dalsi NMI (i behem retence) = kompletni restart
-        ld   ix,0                   ; IXL = akumulator chybnych bitu (IXH nepouzit)
+        ld   iy,p6_retention        ; dalsi NMI (po vysledcich) = dalsi krok sweepu
+        xor  a
+        ld   ixl,a                  ; IXL = 0 (akumulator chyb); IXH (=krok k) zustava!
     IFDEF SERIAL
         ld   sp,0000H               ; zasobnik pro tisk (vrchol RAM)
         ld   de,MSG_P6_BANNER
         call SENDSTR
     ENDIF
 
-        P6_HIGH 000H, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
-        P6_HIGH 000H, P6_SV0, P6_CNT_16MS, MSG_P6_T16
-        P6_HIGH 000H, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
-        P6_HIGH 000H, P6_SV1, P6_CNT_16MS, MSG_P6_T16
-        P6_LOW  000H, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
-        P6_LOW  000H, P6_SV0, P6_CNT_16MS, MSG_P6_T16
-        P6_LOW  000H, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
-        P6_LOW  000H, P6_SV1, P6_CNT_16MS, MSG_P6_T16
-        P6_HIGH 0FFH, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
-        P6_HIGH 0FFH, P6_SV0, P6_CNT_16MS, MSG_P6_T16
-        P6_HIGH 0FFH, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
-        P6_HIGH 0FFH, P6_SV1, P6_CNT_16MS, MSG_P6_T16
-        P6_LOW  0FFH, P6_SV0, P6_CNT_2MS,  MSG_P6_T2
-        P6_LOW  0FFH, P6_SV0, P6_CNT_16MS, MSG_P6_T16
-        P6_LOW  0FFH, P6_SV1, P6_CNT_2MS,  MSG_P6_T2
-        P6_LOW  0FFH, P6_SV1, P6_CNT_16MS, MSG_P6_T16
+        P6_HIGH 000H, P6_SV0
+        P6_HIGH 000H, P6_SV1
+        P6_LOW  000H, P6_SV0
+        P6_LOW  000H, P6_SV1
+        P6_HIGH 0FFH, P6_SV0
+        P6_HIGH 0FFH, P6_SV1
+        P6_LOW  0FFH, P6_SV0
+        P6_LOW  0FFH, P6_SV1
 
-        ld   a,ixl                  ; vysledek (bitmapa retencne slabych cipu)
-        jp   blink_diag             ; ROM rutina; nikdy nevrati
+        ; --- vysledek + priprava dalsiho kroku sweepu ---
+        ld   a,ixl                  ; A = nasbirane chyby (bitmapa slabych cipu)
+        ld   d,a                    ; D = bad_bits pro blink_diag
+        ld   a,ixh                  ; A = krok k
+        inc  a                      ; A = k+1 = pocet hlavickovych bliknuti
+        ld   ixl,a                  ; IXL = header count pro blink_diag
+        ld   a,ixh                  ; posun kroku pro dalsi NMI (clamp na KMAX)
+        cp   P6_KMAX
+        jr   nc,.pclamp             ; k >= KMAX -> nezvysovat (drz na maximu)
+        inc  a
+        ld   ixh,a
+.pclamp:
+        jp   blink_diag_outer       ; ROM rutina; D=bad_bits, IXL=k+1; nikdy nevrati
 
 ; --- Stuby pro region 0000-3FFF (kopiruji se do 8000H) ---
 ; Position-independent (jen jr / registrove skoky). Vstup: C=vzor, DE=navrat v ROM.
@@ -1457,6 +1532,7 @@ p2_halt:
         out  (PORT3),a              ; MP1=0: ROM zpet na 0000H-3FFFH
     IFDEF RETENTION
         ld   iy,p6_retention        ; od ted NMI z blink_diag spusti retencni test
+        ld   ix,0                   ; krok sweepu k=0; IXL=0 (P0-P5 bez hlavicky)
     ENDIF
         ld   a,(ERR_BITS)
         jp   blink_diag             ; ROM rutina; nikdy nevrati
@@ -2092,8 +2168,7 @@ MSG_P6_BANNER: DB "P6 Retention DRAM",13,10,0
 MSG_P6R_HI:    DB "P6 4000-FFFF p",0
 MSG_P6R_LO:    DB "P6 0000-3FFF p",0
 MSG_P6_SV:     DB " SV",0
-MSG_P6_T2:     DB " 02ms",0
-MSG_P6_T16:    DB " 16ms",0
+MSG_P6_K:      DB " k=",0
 MSG_P6_BITS:   DB " bits=",0
     ENDIF
     ENDIF
