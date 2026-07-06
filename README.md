@@ -15,7 +15,7 @@ Standalone ROM program pro diagnostiku celých 64 kB RAM počítače **Tesla Ond
 Test probíhá ve třech fázích, aby nikdy nepoužíval neověřenou RAM:
 
 ### Fáze 0 — bootstrap bez zásobníku
-Vstup na `0000H` po resetu. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
+Vstup na `0000H` po resetu. Před vlastním testem inicializuje reset vektor obrazové čítače **8253** (D33/D34) řídicími slovy a hodnotami odvozenými z Ondra ROM — synchronizační signály jsou tak přítomny i při VEN=0. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
 
 Otestuje rozsah `FBC0–FFFF` (1088 B) redukovanou sadou (fyzický checkerboard `A5⊕A10` + March C−). Testuje se nejen budoucí zásobníkový blok `FFC0–FFFF`, ale i jeho **fyzičtí sousedé** v DRAM matici (`FBC0–FFBF`, hlavně col−1 = −`0x400`) — aby měl checkerboard správný vzor i v okolí bloku a odhalil coupling u jeho okraje. Při chybě: vstup do `blink_diag` (se SERIAL navíc výpis na sériovou linku). Při úspěchu: nastaví zásobník a přejde do fáze 1.
 
@@ -28,7 +28,7 @@ Zkopíruje testovací kód do ověřené horní RAM (`C000H`), přeskočí tam a
 Rozsah `0000–BFFF` je záměrně velký: P2 (adresová jednoznačnost) tak odhalí i aliasování **mezi** dolní a horní RAM — např. adresová linka A14 zaseklá na 1 by způsobila, že `0000–3FFF` i `4000–7FFF` míří na stejné fyzické buňky. S kratším rozsahem by se tato chyba přehlédla.
 
 ### Fáze 3 — závěr
-Vstup do `blink_diag`: bez chyb bliká zelenou LED s vysokým tónem, s chybami vadné bity blikají žlutě s nižším tónem — vše 8× za cyklus, opakuje se donekonečna. Se SERIAL: před vstupem do `blink_diag` vypíše souhrn `DONE errors_total=XXXX` + `Halting.`
+Vstup do `blink_diag`: bez chyb bliká zelenou LED s vysokým tónem, s chybami vadné bity blikají žlutě s nižším tónem — vše 8× za cyklus, opakuje se donekonečna. Se SERIAL: před vstupem do `blink_diag` vypíše souhrn `DONE errors_total=XXXX` + `Waiting for NMI.`
 
 ## Zvukově-LED diagnostika (blink_diag) — primární výstup
 
@@ -160,15 +160,15 @@ P6 **záměrně ničí RAM**, proto není součástí řetězce P0–P5. Spoušt
 Každý cyklus se oznámí a po proběhnutí vypíše nalezené chybné bity:
 
 ```
-P6 Retention DRAM
+P6 DRAM Retention test with 2^1 ms
 P6 4000-FFFF p00 SV00 k=00 bits=00
 P6 4000-FFFF p00 SV40 k=00 bits=00
 ...
 P6 0000-3FFF pFF SV40 k=00 bits=00
-[→ blink_diag]
+Waiting for NMI.
 ```
 
-`p` = vzor, `SV` = starve-hodnota registru `R`, `k` = krok sweepu (perioda = 2 ms<<k), `bits=` = bitmapa retenčně slabých čipů v daném cyklu (`00` = OK). Tisk běží jen *mezi* hladověními (kdy je zásobník platný), ne během nich — proto P6 zachová plné pokrytí včetně `FFC0–FFFF` a zásobník si před každým výpisem obnoví (`ld sp,0`).
+`p` = vzor, `SV` = starve-hodnota registru `R`, `k` = krok sweepu (perioda = 2 ms<<k), `bits=` = bitmapa retenčně slabých čipů v daném cyklu (`00` = OK). Banner na začátku hlásí periodu jako `2^n ms` (`n` = `k+1`, protože 2 ms = 2¹ ms) — tiskne se **desítkově bez vedoucí nuly** (`1`…`15`, ne hexadecimálně, aby `n=10` nevypadalo jako `0A`). Po doběhnutí cyklu vypíše `Waiting for NMI.` (stejná hláška jako po P0–P5) — signalizuje, že se čeká na další NMI (posun sweepu nebo restart). Tisk běží jen *mezi* hladověními (kdy je zásobník platný), ne během nich — proto P6 zachová plné pokrytí včetně `FFC0–FFFF` a zásobník si před každým výpisem obnoví (`ld sp,0`).
 
 ### Omezení
 
@@ -196,7 +196,7 @@ P1 Checkerboard 0000-BFFF
 errors=0000
 ...
 DONE errors_total=0002
-Halting.
+Waiting for NMI.
 [→ blink_diag]
 ```
 
@@ -223,9 +223,9 @@ Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*
 
 ```bat
 build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1807 B, vejde se do 2716
-build.bat SERIAL             ; + plný sériový výstup                     → ~2991 B, vyžaduje 2764
+build.bat SERIAL             ; + plný sériový výstup                     → ~3039 B, vyžaduje 2764
 build.bat RETENTION          ; + retenční sweep P6 (blink-only)          → ~2477 B, vyžaduje 2764
-build.bat SERIAL RETENTION   ; vše dohromady                            → ~4127 B, vyžaduje 2764
+build.bat SERIAL RETENTION   ; vše dohromady                            → ~4213 B, vyžaduje 2764
 ```
 
 Výstup: `build/ramtest.bin` — surový ROM image. Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). Lze kombinovat. P6 se do 2716 nevejde — vyžaduje 2764.

@@ -153,10 +153,49 @@ reset:
     IFDEF RETENTION
         ld   iy,0           ; NMI dispatch (0 = restart testu) — viz nmi nize
     ENDIF
-        ld   a,CTRL_ROM
-        out  (PORT3),a
         ld   a,PORT10_IDLE
         out  (PORT10),a
+
+        ; Inicializace 8253 (D33=H-citac, D34=V-citac).
+        ; D33 cte A8-A15 (= reg A = HOR hodnota), D34 cte A0-A7 rotovane
+        ; doleva o 1 bit (proto port = ROR(VER,1)). Kazdy IN spusti zapis.
+        ; PORT3 bity 4-5 (SA0/SA1) vybiraji registr 8253.
+
+        ; Ricici slova (SA0=SA1=1 -> ridici registr 8253)
+        ld   a,030H
+        out  (PORT3),a
+        ld   a,014H         ; H-CTR0: SC=00, RW=01(LSB), mod 2 (delka linky)
+        in   a,(009H)       ; V-CTR0: 0x12 -> ROR=0x09, mod 1 LSB (linky 0..255)
+        ld   a,07AH         ; H-CTR1: SC=01, RW=11(16b), mod 5 (H-sync start)
+        in   a,(03DH)       ; V-CTR1: 0x7A -> ROR=0x3D, mod 5 16b (V-sync start)
+        ld   a,0B2H         ; H-CTR2: SC=10, RW=11(16b), mod 1 (pocet znaku)
+        in   a,(05AH)       ; V-CTR2: 0xB4 -> ROR=0x5A, mod 2 16b (pocet radku)
+
+        ; Hodnoty CTR0 (SA0=SA1=0 -> CTR0)
+        xor  a
+        out  (PORT3),a
+        ld   a,64           ; H-CTR0 = 64 (delka H-linky)
+        in   a,(0FFH)       ; V-CTR0 = 255 -> ROR(0xFF,1)=0xFF
+
+        ; CTR1 hodnoty LSB+MSB (SA0=1, SA1=0 -> CTR1)
+        ld   a,010H
+        out  (PORT3),a
+        ld   a,47           ; H-CTR1 LSB = 47 (H-sync start)
+        in   a,(008H)       ; V-CTR1 LSB = 16 (272 mod 256) -> ROR=0x08
+        xor  a              ; H-CTR1 MSB = 0
+        in   a,(080H)       ; V-CTR1 MSB = 1 -> ROR(1)=0x80
+
+        ; CTR2 hodnoty LSB+MSB (SA0=0, SA1=1 -> CTR2)
+        ld   a,020H
+        out  (PORT3),a
+        ld   a,41           ; H-CTR2 LSB = 41 (40 znaku)
+        in   a,(01CH)       ; V-CTR2 LSB = 56 (312 mod 256) -> ROR=0x1C
+        xor  a              ; H-CTR2 MSB = 0
+        in   a,(080H)       ; V-CTR2 MSB = 1 -> ROR(1)=0x80
+
+        ; Obnov PORT3 = CTRL_ROM = 0
+        xor  a
+        out  (PORT3),a
         jp   phase0
 
         DEFS 0066H-$,0  ; vyplneni do NMI vektoru
@@ -679,7 +718,12 @@ p6_retention:
         ld   ixl,a                  ; IXL = 0 (akumulator chyb); IXH (=krok k) zustava!
     IFDEF SERIAL
         ld   sp,0000H               ; zasobnik pro tisk (vrchol RAM)
-        ld   de,MSG_P6_BANNER
+        ld   de,MSG_P6_BANNER1      ; "P6 DRAM Retention test with 2^"
+        call SENDSTR
+        ld   a,ixh                  ; k
+        inc  a                      ; n = k+1 (perioda = 2 ms<<k = 2^n ms)
+        call SENDDEC                ; desitkove, bez vedouci nuly (n az do 15)
+        ld   de,MSG_P6_BANNER2      ; " ms"
         call SENDSTR
     ENDIF
 
@@ -704,6 +748,11 @@ p6_retention:
         inc  a
         ld   ixh,a
 .pclamp:
+    IFDEF SERIAL
+        ld   sp,0000H               ; re-arm zasobniku pred tiskem
+        ld   de,MSG_HALT            ; "Waiting for NMI." (D=bad_bits, IXL prezije - viz nize)
+        call SENDSTR
+    ENDIF
         jp   blink_diag_outer       ; ROM rutina; D=bad_bits, IXL=k+1; nikdy nevrati
 
 ; --- Stuby pro region 0000-3FFF (kopiruji se do 8000H) ---
@@ -854,6 +903,29 @@ SENDHEX16:
         ld   a,l
         call SENDHEX8
         pop  af
+        ret
+
+; SENDDEC: posle cislo v A (0-99) desitkove, bez vedouci nuly. Zachovava A.
+SENDDEC:
+        push bc
+        push af
+        ld   b,0            ; B = desitky
+.tens:  cp   10
+        jr   c,.print
+        sub  10
+        inc  b
+        jr   .tens
+.print: ld   c,a             ; C = jednotky
+        ld   a,b
+        or   a
+        jr   z,.units        ; desitky=0 -> preskoc vedouci nulu
+        add  a,'0'
+        call SENDBYTE
+.units: ld   a,c
+        add  a,'0'
+        call SENDBYTE
+        pop  af
+        pop  bc
         ret
 
 SENDCRLF:
@@ -2133,7 +2205,7 @@ p2_MSG_CRLF:    DB 13,10,0
 p2_MSG_ERR:     DB "E ",0
 p2_MSG_ERRORS:  DB "errors=",0
 p2_MSG_DONE:    DB "DONE errors_total=",0
-p2_MSG_HALT:    DB "Halting.",13,10,0
+p2_MSG_HALT:    DB "Waiting for NMI.",13,10,0
 p2_MSG_P1:      DB "P1 Checkerboard 0000-BFFF",13,10,0
 p2_MSG_P2:      DB "P2 Adresa 0000-BFFF",13,10,0
 p2_MSG_P3:      DB "P3 March-C 0000-BFFF",13,10,0
@@ -2154,7 +2226,7 @@ MSG_BANNER: DB "Memory test v 1.0",13,10,0
 MSG_P0:     DB "P0 Stack FFC0-FFFF",13,10,0
 MSG_P0_OK:  DB "OK",13,10,0
 MSG_P0ERR:  DB "E0 STACKBLOCK ",0
-MSG_HALT:   DB "Halting.",13,10,0
+MSG_HALT:   DB "Waiting for NMI.",13,10,0
 MSG_CRLF:   DB 13,10,0
 MSG_ERR:    DB "E ",0
 MSG_ERRORS: DB "errors=",0
@@ -2164,7 +2236,8 @@ MSG_P3:     DB "P3 March-C 4000-FFBF",13,10,0
 MSG_P4:     DB "P4 March-B 4000-FFBF",13,10,0
 MSG_P5:     DB "P5 MovInv 4000-FFBF",13,10,0
     IFDEF RETENTION
-MSG_P6_BANNER: DB "P6 Retention DRAM",13,10,0
+MSG_P6_BANNER1: DB "P6 DRAM Retention test with 2^",0
+MSG_P6_BANNER2: DB " ms",13,10,0
 MSG_P6R_HI:    DB "P6 4000-FFFF p",0
 MSG_P6R_LO:    DB "P6 0000-3FFF p",0
 MSG_P6_SV:     DB " SV",0
