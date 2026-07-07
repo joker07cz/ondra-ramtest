@@ -97,7 +97,10 @@ Nstop EQU 26
         DELAYA Nb
         ld   a,l
         and  04H
-        or   PORT10_IDLE & ~04H
+        nop                         ; +12 T kalibrace: TX_BYTE_BLINK ma tady
+        nop                         ; ld b,a/rrca/or b (12 T) navic. Bez toho
+        nop                         ; bezi TX_BYTE ~200 T/bit (-3,9%) misto ~211
+        or   PORT10_IDLE & ~04H     ; a realny UART (vlastni +-2-3%) se rozsype.
         out  (PORT10),a
         rrc  l
         dec  c
