@@ -637,6 +637,7 @@ P6_BOTH     EQU 0ACH        ; hlavicka blink_diag: obe LED on + ton 5 (odlisny o
         ld   a,h
         or   l
         jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+    IFNDEF P6_NOSTARVE
         ld   c,sv                   ; --- starve (nested: HL=2^k vnejsi, DE=103 vnitrni) ---
         ld   a,ixh                  ; A = k
         ld   hl,1                   ; HL = 2^k (vnejsi citac)
@@ -656,6 +657,7 @@ P6_BOTH     EQU 0ACH        ; hlavicka blink_diag: obe LED on + ton 5 (odlisny o
         ld   a,h
         or   l
         jr   nz,.o
+    ENDIF                           ; P6_NOSTARVE: diagnostika — hladoveni preskoceno
         ld   hl,HIGH_START          ; compare 4000-FFFF
         ld   c,patt
         ld   b,0                    ; B = chybne bity tohoto cyklu
@@ -704,7 +706,9 @@ P6_BOTH     EQU 0ACH        ; hlavicka blink_diag: obe LED on + ton 5 (odlisny o
         ld   c,patt                 ; C=vzor, DE=navrat do ROM
         ld   de,.r1
         jp   P6_STUB
-.r1:    ld   c,sv                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
+.r1:                                ; navrat z fill-stubu (label nutny i bez starve)
+    IFNDEF P6_NOSTARVE
+        ld   c,sv                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
         ld   a,ixh                  ; A = k
         ld   hl,1                   ; HL = 2^k (vnejsi citac)
         or   a
@@ -723,6 +727,7 @@ P6_BOTH     EQU 0ACH        ; hlavicka blink_diag: obe LED on + ton 5 (odlisny o
         ld   a,h
         or   l
         jr   nz,.o
+    ENDIF                           ; P6_NOSTARVE: diagnostika — hladoveni preskoceno
         ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
         ld   de,P6_STUB
         ld   bc,p6_cmpstub_end-p6_cmpstub
