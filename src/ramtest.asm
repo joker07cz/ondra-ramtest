@@ -773,6 +773,11 @@ p6_retention:
         P6_LOW  0FFH, P6_SV1
 
         ; --- vysledek + priprava dalsiho kroku sweepu ---
+    IFDEF SERIAL
+        ld   sp,0000H               ; re-arm zasobniku pred tiskem
+        ld   de,MSG_HALT            ; "Waiting for NMI." — tisknout DRIV, nez se chyby
+        call SENDSTR                ; presunou do D (ld de,... by bad_bits v D prepsalo!)
+    ENDIF
         ld   a,ixl                  ; A = nasbirane chyby (bitmapa slabych cipu)
         ld   d,a                    ; D = bad_bits pro blink_diag
         ld   a,ixh                  ; A = krok k
@@ -784,11 +789,6 @@ p6_retention:
         inc  a
         ld   ixh,a
 .pclamp:
-    IFDEF SERIAL
-        ld   sp,0000H               ; re-arm zasobniku pred tiskem
-        ld   de,MSG_HALT            ; "Waiting for NMI." (D=bad_bits, IXL prezije - viz nize)
-        call SENDSTR
-    ENDIF
         jp   blink_diag_outer       ; ROM rutina; D=bad_bits, IXL=k+1; nikdy nevrati
 
 ; --- Stuby pro region 0000-3FFF (kopiruji se do 8000H) ---
