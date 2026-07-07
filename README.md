@@ -115,7 +115,7 @@ Pro každé z pěti pozadí `P ∈ {00H, FFH, 55H, AAH, A5⊕A10}`:
 
 Různá pozadí odhalí coupling faults závislé na konkrétním datovém vzoru (data-background sensitive faults), které March testy s pouhými `00H`/`FFH` mohou minout. Páté pozadí je **fyzická šachovnice `A5⊕A10`** (stejný vzor jako [P1](#p1--fyzický-checkerboard-šachovnice), makro `CHECKER_PATTERN`) — pro fyzicky sousední buňky nejhorší případ, protože každá má opačné datové pozadí. Nejdůkladnější test — trvá nejdéle.
 
-> **Retenční test je k dispozici jako volitelný průchod P6** (přepínač `build.bat RETENTION`, viz sekce [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) níže). Refresh nejde softwarově *zastavit* — registr `R` procesoru obnovuje DRAM při každém M1 cyklu (i během `HALT`). Jde ho ale *přesměrovat*: smyčka `ld r,a` drží `R` na pevné hodnotě, takže se obnovuje jen pár řádků a zbytek po >2 ms ztratí obsah. Čip К565РУ5Г je 128cyklový/2 ms, takže 7bitový refresh registrem `R` jinak plně stačí. Podrobně v [docs/dram_fault_models.md](docs/dram_fault_models.md).
+> **Retenční test je k dispozici jako volitelný průchod P6** (soubor `build/ramtest_retention.bin`, viz sekce [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) níže). Refresh nejde softwarově *zastavit* — registr `R` procesoru obnovuje DRAM při každém M1 cyklu (i během `HALT`). Jde ho ale *přesměrovat*: smyčka `ld r,a` drží `R` na pevné hodnotě, takže se obnovuje jen pár řádků a zbytek po >2 ms ztratí obsah. Čip К565РУ5Г je 128cyklový/2 ms, takže 7bitový refresh registrem `R` jinak plně stačí. Podrobně v [docs/dram_fault_models.md](docs/dram_fault_models.md).
 
 ## P6 — Retenční test DRAM (R-starvation) *(volitelné, `build.bat RETENTION`)*
 
@@ -221,14 +221,29 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 
 Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
 
+**`build.bat`** (bez parametrů) sestaví **všechny 4 varianty najednou**, každou do vlastního souboru — žádná se nepřepisuje:
+
 ```bat
-build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1827 B, vejde se do 2716
-build.bat SERIAL             ; + plný sériový výstup                     → ~3039 B, vyžaduje 2764
-build.bat RETENTION          ; + retenční sweep P6 (blink-only)          → ~2497 B, vyžaduje 2764
-build.bat SERIAL RETENTION   ; vše dohromady                            → ~4213 B, vyžaduje 2764
+build.bat
+```
+```
+build/ramtest.bin                    ; blink-only (P0–P5, bez sériového výstupu) → ~1827 B, vejde se do 2716
+build/ramtest_serial.bin             ; + plný sériový výstup                     → ~3039 B, vyžaduje 2764
+build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2497 B, vyžaduje 2764
+build/ramtest_serial_retention.bin   ; vše dohromady                            → ~4213 B, vyžaduje 2764
 ```
 
-Výstup: `build/ramtest.bin` — surový ROM image. Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). Lze kombinovat. P6 se do 2716 nevejde — vyžaduje 2764.
+Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` (kompilační `--define`, uvnitř `src/ramtest.asm`) přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). P6 se do 2716 nevejde — vyžaduje 2764.
+
+**Alternativa: `make`** (vyžaduje GNU Make, např. z MSYS2/Git for Windows) — stejný výstup, navíc s inkrementálním přebuildem jen dotčené varianty:
+
+```bat
+make              ; vse (ekvivalent build.bat)
+make ramtest_serial          ; jen jedna varianta
+make clean        ; smaze build/
+```
+
+*Poznámka:* `Makefile` má natvrdo cestu k `bash.exe`/`rm.exe`/`mkdir.exe` z `C:\msys64\` (nativní `make` na Windows neumí spustit `rm -rf`/`mkdir -p` bez shellu). Pokud MSYS2 není nainstalované v této cestě, uprav proměnné `RM`/`MKDIR` na začátku `Makefile`, nebo použij `build.bat`.
 
 Na **úplném konci** binárky (poslední bajty ROM image, nezávisle na přepínačích) je vždy čitelný ASCII řetězec `MSG_BANNER` (`"Memory test v 1.0"`) — identifikace testu a verze viditelná přímo v hex dumpu, bez nutnosti spuštění. Se `SERIAL` ho program navíc vypíše jako úvodní banner (stejná konstanta, žádná duplicita).
 

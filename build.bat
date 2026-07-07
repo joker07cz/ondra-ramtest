@@ -7,19 +7,29 @@ set OUTDIR=build
 
 if not exist %OUTDIR% mkdir %OUTDIR%
 
-set DEFINES=
-for %%A in (%*) do (
-    if "%%A"=="SERIAL"     set DEFINES=!DEFINES! --define SERIAL
-    if "%%A"=="RETENTION"  set DEFINES=!DEFINES! --define RETENTION
-)
+set FAIL=0
 
-%SJASMPLUS% %DEFINES% --lst=%OUTDIR%\ramtest.lst --raw=%OUTDIR%\ramtest.bin %SRC%
+call :build ""                                ramtest
+call :build "--define SERIAL"                  ramtest_serial
+call :build "--define RETENTION"               ramtest_retention
+call :build "--define SERIAL --define RETENTION" ramtest_serial_retention
 
-if %ERRORLEVEL%==0 (
-    echo.
-    echo Build OK: %OUTDIR%\ramtest.bin
-) else (
-    echo.
+echo.
+if %FAIL%==1 (
     echo Build FAILED
     exit /b 1
 )
+echo Vsechny 4 varianty sestaveny do %OUTDIR%\
+exit /b 0
+
+:build
+set DEFINES=%~1
+set NAME=%~2
+%SJASMPLUS% %DEFINES% --lst=%OUTDIR%\%NAME%.lst --raw=%OUTDIR%\%NAME%.bin %SRC% >nul 2>&1
+if not "%ERRORLEVEL%"=="0" (
+    echo FAILED: %NAME%.bin
+    set FAIL=1
+    exit /b 0
+)
+for %%F in (%OUTDIR%\%NAME%.bin) do echo OK: %NAME%.bin ^(%%~zF bytes^)
+exit /b 0
