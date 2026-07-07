@@ -15,7 +15,7 @@ Standalone ROM program pro diagnostiku celých 64 kB RAM počítače **Tesla Ond
 Test probíhá ve třech fázích, aby nikdy nepoužíval neověřenou RAM:
 
 ### Fáze 0 — bootstrap bez zásobníku
-Vstup na `0000H` po resetu. Před vlastním testem inicializuje reset vektor obrazové čítače **8253** (D33/D34) řídicími slovy a hodnotami odvozenými z Ondra ROM — synchronizační signály jsou tak přítomny i při VEN=0. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
+Vstup na `0000H` po resetu. Před vlastním testem inicializuje reset vektor obrazové čítače **8253** (D33/D34) řídicími slovy a hodnotami odvozenými z Ondra ROM — synchronizační signály jsou tak přítomny i při VEN=0. Hned po tom zapípá **sweep všech 7 tónů (1–7, ~100 ms každý)** a ~300 ms ticho — akustické potvrzení, že ROM žije, ještě než začne samotný test. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
 
 Otestuje rozsah `FBC0–FFFF` (1088 B) redukovanou sadou (fyzický checkerboard `A5⊕A10` + March C−). Testuje se nejen budoucí zásobníkový blok `FFC0–FFFF`, ale i jeho **fyzičtí sousedé** v DRAM matici (`FBC0–FFBF`, hlavně col−1 = −`0x400`) — aby měl checkerboard správný vzor i v okolí bloku a odhalil coupling u jeho okraje. Při chybě: vstup do `blink_diag` (se SERIAL navíc výpis na sériovou linku). Při úspěchu: nastaví zásobník a přejde do fáze 1.
 
@@ -222,13 +222,15 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
 
 ```bat
-build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1807 B, vejde se do 2716
+build.bat                    ; blink-only (P0–P5, bez sériového výstupu) → ~1827 B, vejde se do 2716
 build.bat SERIAL             ; + plný sériový výstup                     → ~3039 B, vyžaduje 2764
-build.bat RETENTION          ; + retenční sweep P6 (blink-only)          → ~2477 B, vyžaduje 2764
+build.bat RETENTION          ; + retenční sweep P6 (blink-only)          → ~2497 B, vyžaduje 2764
 build.bat SERIAL RETENTION   ; vše dohromady                            → ~4213 B, vyžaduje 2764
 ```
 
 Výstup: `build/ramtest.bin` — surový ROM image. Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). Lze kombinovat. P6 se do 2716 nevejde — vyžaduje 2764.
+
+Na **úplném konci** binárky (poslední bajty ROM image, nezávisle na přepínačích) je vždy čitelný ASCII řetězec `MSG_BANNER` (`"Memory test v 1.0"`) — identifikace testu a verze viditelná přímo v hex dumpu, bez nutnosti spuštění. Se `SERIAL` ho program navíc vypíše jako úvodní banner (stejná konstanta, žádná duplicita).
 
 ## Parametry
 

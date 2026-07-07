@@ -196,6 +196,37 @@ reset:
         ; Obnov PORT3 = CTRL_ROM = 0
         xor  a
         out  (PORT3),a
+
+        ; "Zijeme": sweep vsech 7 tonu (1..7), kazdy ~100 ms, pak ~300 ms ticho.
+        ; Cistokrevne registrove (zadny stack/RAM pristup) — bezi pred overenim
+        ; zasobnikoveho bloku ve fazi 0. Ton je v bitech 7-5 (0-7), zbytek
+        ; PORT10_IDLE (LED zhasnute): hodnota = (ton<<5) | 0FH.
+        ld   h,1                    ; H = aktualni ton (1..7)
+.tone:  ld   a,h
+        add  a,a
+        add  a,a
+        add  a,a
+        add  a,a
+        add  a,a                    ; A = ton<<5
+        or   0FH                    ; | PORT10_IDLE (LED zhasnute)
+        out  (PORT10),a
+        ld   bc,7692                ; ~100 ms @ 2 MHz (26 T/iter)
+.d1:    dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.d1
+        inc  h
+        ld   a,h
+        cp   8
+        jr   c,.tone                ; dokud ton<8, pokracuj (1..7)
+        ld   a,PORT10_IDLE          ; ticho
+        out  (PORT10),a
+        ld   bc,23077               ; ~300 ms ticho
+.d2:    dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.d2
+
         jp   phase0
 
         DEFS 0066H-$,0  ; vyplneni do NMI vektoru
@@ -2222,7 +2253,6 @@ RELOC_END:
 ; ============================================================
 
     IFDEF SERIAL
-MSG_BANNER: DB "Memory test v 1.0",13,10,0
 MSG_P0:     DB "P0 Stack FFC0-FFFF",13,10,0
 MSG_P0_OK:  DB "OK",13,10,0
 MSG_P0ERR:  DB "E0 STACKBLOCK ",0
@@ -2245,3 +2275,10 @@ MSG_P6_K:      DB " k=",0
 MSG_P6_BITS:   DB " bits=",0
     ENDIF
     ENDIF
+
+; ============================================================
+; Identifikace ROM — vzdy pritomna (vsechny varianty buildu),
+; nezavisla na SERIAL. Viditelna primo v hex dumpu obrazu, i bez
+; spusteni. Se SERIAL ji navic tiskne faze 0 jako uvodni banner.
+; ============================================================
+MSG_BANNER: DB "Memory test v 1.0",13,10,0
