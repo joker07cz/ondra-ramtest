@@ -1,0 +1,3189 @@
+# file opened: ramtest.asm
+   1  0000              ; RAM test pro Tesla Ondra SPO 186
+   2  0000              ; Z80 @ 2 MHz, 64 kB DRAM, beh z ROM
+   3  0000              ; Asembler: SjASMPlus
+   4  0000              ;
+   5  0000              ; Kompilacni prepinace:
+   6  0000              ;   --define SERIAL   zapne seriovy vystup (9600 Bd) a podrobny vypis chyb
+   7  0000              ;                     bez tohoto prepinace: pouze zvukove/LED diagnostika (blink_diag)
+   8  0000
+   9  0000              ; ============================================================
+  10  0000              ; Hardwarove konstanty
+  11  0000              ; ============================================================
+  12  0000
+  13  0000              PORT3   EQU 03H
+  14  0000              PORT10  EQU 0AH
+  15  0000
+  16  0000              CTRL_ROM EQU 00H        ; VEN=0, MP0=0, MP1=0 (ROM dole)
+  17  0000              CTRL_RAM EQU 02H        ; VEN=0, MP0=0, MP1=1 (RAM dole)
+  18  0000
+  19  0000              ; Port10 klidovy stav: bit2=1 (mark/TX), bit3=1 (/STB neaktivni), LED off=1
+  20  0000              PORT10_IDLE EQU 0FH     ; 0000_1111  (bit0=green off, bit1=yellow off)
+  21  0000
+  22  0000              ; Blikaci diagnostika (blink_diag): bity 7-5 = ton, ostatni z PORT10_IDLE
+  23  0000              BLINK_GOOD  EQU 0EEH    ; ton 7 (111) + zelena LED (bit0=0): spravny bit
+  24  0000              BLINK_BAD   EQU 06DH    ; ton 3 (011) + zluta LED (bit1=0): spatny bit
+  25  0000
+  26  0000              ; ============================================================
+  27  0000              ; Parametry
+  28  0000              ; ============================================================
+  29  0000
+  30  0000              STACK_BLOCK_START EQU 0FFC0H
+  31  0000              STACK_BLOCK_SIZE  EQU 64
+  32  0000              STACK_BLOCK_END   EQU STACK_BLOCK_START + STACK_BLOCK_SIZE - 1
+  33  0000
+  34  0000              ; Faze 0 testuje nejen zasobnikovy blok (FFC0-FFFF), ale i jeho fyzicke
+  35  0000              ; sousedy, aby fyzicky checkerboard mel spravny vzor i v okoli. Sousedi
+  36  0000              ; zasobniku v DRAM matici: col-1 = FBC0-FBFF (-0x400). Souvisly rozsah
+  37  0000              ; FBC0-FFFF (= 0x440 = 1088 B) pokryje zasobnik i vsechny jeho sousedy.
+  38  0000              P0_START EQU 0FBC0H     ; FBC0H .. FFFFH (konec = 0FFFFH)
+  39  0000
+  40  0000              RELOC_DST  EQU 0C000H
+  41  0000              HIGH_START EQU 04000H
+  42  0000              HIGH_END   EQU 0FFBFH   ; horni hranice faze 1 (FFC0-FFFF = zasobnikovy blok)
+  43  0000              LOW_START  EQU 00000H
+  44  0000              LOW_END    EQU 0BFFFH
+  45  0000
+  46  0000              ; ============================================================
+  47  0000              ; Spolecna makra (vzdy, i bez SERIAL)
+  48  0000              ; ============================================================
+  49  0000
+  50  0000              ; CHECKER_PATTERN: HL=adresa -> A = 00H/FFH podle fyzicke sachovnice A5^A10.
+  51  0000              ; A5 = LSB radkove adresy DRAM (bit5 v L), A10 = LSB sloupcove (bit2 v H).
+  52  0000              ; Fyzicky sousedni bunka (radek+-1 nebo sloupec+-1) ma vzdy opacnou hodnotu.
+  53  0000              ; Nici jen A a priznaky; HL, BC, DE zachovany — funguje i bezzasobnikove.
+  54  0000                  MACRO CHECKER_PATTERN
+  55  0000 ~                    ld   a,h
+  56  0000 ~                    add  a,a
+  57  0000 ~                    add  a,a
+  58  0000 ~                    add  a,a            ; bit2(H)=A10 -> bit5
+  59  0000 ~                    xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+  60  0000 ~                    and  020H           ; izoluj bit5 -> 000H / 020H
+  61  0000 ~                    add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+  62  0000 ~                    sbc  a,a            ; carry? 0FFH : 000H
+  63  0000                  ENDM
+  64  0000
+  65  0000              ; ============================================================
+  66  0000              ; Casovaci konstanty (2 MHz, VEN=0, 9600 Bd 8N2) — jen pro SERIAL
+  67  0000              ; Perioda bitu = 1/9600 s = 104 us = 208 T pri 2 MHz.
+  68  0000              ; DELAYA n: smycka "ld a,n / dec a / jr nz" = 16n+2 T.
+  69  0000              ; ============================================================
+  70  0000
+  71  0000                  IFDEF SERIAL
+  72  0000
+  73  0000              Nb    EQU 9
+  74  0000              Nstop EQU 26
+  75  0000
+  76  0000              ; ============================================================
+  77  0000              ; Makra
+  78  0000              ; ============================================================
+  79  0000
+  80  0000                  MACRO DELAYA n
+  81  0000 ~                    ld   a,n
+  82  0000 ~            .dla:   dec  a
+  83  0000 ~                    jr   nz,.dla
+  84  0000                  ENDM
+  85  0000
+  86  0000              ; TX_BYTE: posle bajt v A seriove (LSB prvni, 8N2). Nici: A, C, L.
+  87  0000                  MACRO TX_BYTE
+  88  0000 ~                    ld   l,a
+  89  0000 ~                    ld   c,08H                  ; pocitadlo 8 datovych bitu
+  90  0000 ~                    ld   a,PORT10_IDLE & ~04H   ; start bit: bit2=0 (space)
+  91  0000 ~                    out  (PORT10),a
+  92  0000 ~                    rlc  l
+  93  0000 ~                    rlc  l                      ; bit0 (LSB) → bit2 (TX pin)
+  94  0000 ~                    nop
+  95  0000 ~                    nop
+  96  0000 ~            .txb:
+  97  0000 ~                    DELAYA Nb
+  98  0000 ~                    ld   a,l
+  99  0000 ~                    and  04H
+ 100  0000 ~                    nop                         ; +12 T kalibrace: TX_BYTE_BLINK ma tady
+ 101  0000 ~                    nop                         ; ld b,a/rrca/or b (12 T) navic. Bez toho
+ 102  0000 ~                    nop                         ; bezi TX_BYTE ~200 T/bit (-3,9%) misto ~211
+ 103  0000 ~                    or   PORT10_IDLE & ~04H     ; a realny UART (vlastni +-2-3%) se rozsype.
+ 104  0000 ~                    out  (PORT10),a
+ 105  0000 ~                    rrc  l
+ 106  0000 ~                    dec  c
+ 107  0000 ~                    jr   nz,.txb
+ 108  0000 ~                    DELAYA Nb
+ 109  0000 ~                    rrc  l
+ 110  0000 ~                    rrc  l
+ 111  0000 ~                    ld   a,PORT10_IDLE
+ 112  0000 ~                    out  (PORT10),a
+ 113  0000 ~                    DELAYA Nstop
+ 114  0000                  ENDM
+ 115  0000
+ 116  0000              ; TX_BYTE_BLINK: jako TX_BYTE, bit1 kopiruje vysilany bit (zluta LED bliká).
+ 117  0000                  MACRO TX_BYTE_BLINK
+ 118  0000 ~                    ld   l,a
+ 119  0000 ~                    ld   c,08H
+ 120  0000 ~                    ld   a,PORT10_IDLE & ~06H   ; start bit: TX=space(bit2=0), yellow=on(bit1=0)
+ 121  0000 ~                    out  (PORT10),a
+ 122  0000 ~                    rlc  l
+ 123  0000 ~                    rlc  l
+ 124  0000 ~                    nop
+ 125  0000 ~                    nop
+ 126  0000 ~            .txb:
+ 127  0000 ~                    DELAYA Nb
+ 128  0000 ~                    ld   a,l
+ 129  0000 ~                    and  04H                    ; izoluj TX bit (bit2)
+ 130  0000 ~                    ld   b,a
+ 131  0000 ~                    rrca                        ; TX bit na bit1
+ 132  0000 ~                    or   b                      ; bit1 a bit2 oba = TX bit
+ 133  0000 ~                    or   PORT10_IDLE & ~06H
+ 134  0000 ~                    out  (PORT10),a
+ 135  0000 ~                    rrc  l
+ 136  0000 ~                    dec  c
+ 137  0000 ~                    jr   nz,.txb
+ 138  0000 ~                    DELAYA Nb
+ 139  0000 ~                    rrc  l
+ 140  0000 ~                    rrc  l
+ 141  0000 ~                    ld   a,PORT10_IDLE
+ 142  0000 ~                    out  (PORT10),a
+ 143  0000 ~                    DELAYA Nstop
+ 144  0000                  ENDM
+ 145  0000
+ 146  0000                  ENDIF   ; SERIAL
+ 147  0000
+ 148  0000              ; ============================================================
+ 149  0000              ; Reset vektor
+ 150  0000              ; ============================================================
+ 151  0000
+ 152  0000                      ORG  0000H
+ 153  0000
+ 154  0000              reset:
+ 155  0000 F3                   di
+ 156  0001                  IFDEF RETENTION
+ 157  0001 FD 21 00 00          ld   iy,0           ; NMI dispatch (0 = restart testu) — viz nmi nize
+ 158  0005                  ENDIF
+ 159  0005 3E 0F                ld   a,PORT10_IDLE
+ 160  0007 D3 0A                out  (PORT10),a
+ 161  0009
+ 162  0009                      ; Inicializace 8253 (D33=H-citac, D34=V-citac).
+ 163  0009                      ; D33 cte A8-A15 (= reg A = HOR hodnota), D34 cte A0-A7 rotovane
+ 164  0009                      ; doleva o 1 bit (proto port = ROR(VER,1)). Kazdy IN spusti zapis.
+ 165  0009                      ; PORT3 bity 4-5 (SA0/SA1) vybiraji registr 8253.
+ 166  0009
+ 167  0009                      ; Ricici slova (SA0=SA1=1 -> ridici registr 8253)
+ 168  0009 3E 30                ld   a,030H
+ 169  000B D3 03                out  (PORT3),a
+ 170  000D 3E 14                ld   a,014H         ; H-CTR0: SC=00, RW=01(LSB), mod 2 (delka linky)
+ 171  000F DB 09                in   a,(009H)       ; V-CTR0: 0x12 -> ROR=0x09, mod 1 LSB (linky 0..255)
+ 172  0011 3E 7A                ld   a,07AH         ; H-CTR1: SC=01, RW=11(16b), mod 5 (H-sync start)
+ 173  0013 DB 3D                in   a,(03DH)       ; V-CTR1: 0x7A -> ROR=0x3D, mod 5 16b (V-sync start)
+ 174  0015 3E B2                ld   a,0B2H         ; H-CTR2: SC=10, RW=11(16b), mod 1 (pocet znaku)
+ 175  0017 DB 5A                in   a,(05AH)       ; V-CTR2: 0xB4 -> ROR=0x5A, mod 2 16b (pocet radku)
+ 176  0019
+ 177  0019                      ; Hodnoty CTR0 (SA0=SA1=0 -> CTR0)
+ 178  0019 AF                   xor  a
+ 179  001A D3 03                out  (PORT3),a
+ 180  001C 3E 40                ld   a,64           ; H-CTR0 = 64 (delka H-linky)
+ 181  001E DB FF                in   a,(0FFH)       ; V-CTR0 = 255 -> ROR(0xFF,1)=0xFF
+ 182  0020
+ 183  0020                      ; CTR1 hodnoty LSB+MSB (SA0=1, SA1=0 -> CTR1)
+ 184  0020 3E 10                ld   a,010H
+ 185  0022 D3 03                out  (PORT3),a
+ 186  0024 3E 2F                ld   a,47           ; H-CTR1 LSB = 47 (H-sync start)
+ 187  0026 DB 08                in   a,(008H)       ; V-CTR1 LSB = 16 (272 mod 256) -> ROR=0x08
+ 188  0028 AF                   xor  a              ; H-CTR1 MSB = 0
+ 189  0029 DB 80                in   a,(080H)       ; V-CTR1 MSB = 1 -> ROR(1)=0x80
+ 190  002B
+ 191  002B                      ; CTR2 hodnoty LSB+MSB (SA0=0, SA1=1 -> CTR2)
+ 192  002B 3E 20                ld   a,020H
+ 193  002D D3 03                out  (PORT3),a
+ 194  002F 3E 29                ld   a,41           ; H-CTR2 LSB = 41 (40 znaku)
+ 195  0031 DB 1C                in   a,(01CH)       ; V-CTR2 LSB = 56 (312 mod 256) -> ROR=0x1C
+ 196  0033 AF                   xor  a              ; H-CTR2 MSB = 0
+ 197  0034 DB 80                in   a,(080H)       ; V-CTR2 MSB = 1 -> ROR(1)=0x80
+ 198  0036
+ 199  0036                      ; Obnov PORT3 = CTRL_ROM = 0
+ 200  0036 AF                   xor  a
+ 201  0037 D3 03                out  (PORT3),a
+ 202  0039
+ 203  0039                      ; "Zijeme": sweep vsech 7 tonu (1..7), kazdy ~100 ms, pak ~300 ms ticho.
+ 204  0039                      ; Cistokrevne registrove (zadny stack/RAM pristup) — bezi pred overenim
+ 205  0039                      ; zasobnikoveho bloku ve fazi 0. Ton je v bitech 7-5 (0-7), zbytek
+ 206  0039                      ; PORT10_IDLE (LED zhasnute): hodnota = (ton<<5) | 0FH.
+ 207  0039 26 01                ld   h,1                    ; H = aktualni ton (1..7)
+ 208  003B 7C           .tone:  ld   a,h
+ 209  003C 87                   add  a,a
+ 210  003D 87                   add  a,a
+ 211  003E 87                   add  a,a
+ 212  003F 87                   add  a,a
+ 213  0040 87                   add  a,a                    ; A = ton<<5
+ 214  0041 F6 0F                or   0FH                    ; | PORT10_IDLE (LED zhasnute)
+ 215  0043 D3 0A                out  (PORT10),a
+ 216  0045 01 0C 1E             ld   bc,7692                ; ~100 ms @ 2 MHz (26 T/iter)
+ 217  0048 0B           .d1:    dec  bc
+ 218  0049 78                   ld   a,b
+ 219  004A B1                   or   c
+ 220  004B 20 FB                jr   nz,.d1
+ 221  004D 24                   inc  h
+ 222  004E 7C                   ld   a,h
+ 223  004F FE 08                cp   8
+ 224  0051 38 E8                jr   c,.tone                ; dokud ton<8, pokracuj (1..7)
+ 225  0053 3E 0F                ld   a,PORT10_IDLE          ; ticho
+ 226  0055 D3 0A                out  (PORT10),a
+ 227  0057 01 25 5A             ld   bc,23077               ; ~300 ms ticho
+ 228  005A 0B           .d2:    dec  bc
+ 229  005B 78                   ld   a,b
+ 230  005C B1                   or   c
+ 231  005D 20 FB                jr   nz,.d2
+ 232  005F
+ 233  005F C3 6F 00             jp   phase0
+ 234  0062
+ 235  0062 00 00 00 00          DEFS 0066H-$,0  ; vyplneni do NMI vektoru
+ 236  0066
+ 237  0066                      ORG  0066H
+ 238  0066                  IFDEF RETENTION
+ 239  0066              ; NMI vektor — dispatch pres IY: 0 = restart testu, p6_retention = retencni test.
+ 240  0066              ; Nejdriv zhasne LED+zvuk (PORT10), obnovi ROM (MP1=0), pak JP (IY).
+ 241  0066 3E 0F        nmi:    ld   a,PORT10_IDLE         ; LED off, zvuk off (zustaly by z blink_diag)
+ 242  0068 D3 0A                out  (PORT10),a
+ 243  006A AF                   xor  a                      ; CTRL_ROM = 0
+ 244  006B D3 03                out  (PORT3),a
+ 245  006D FD E9                jp   (iy)
+ 246  006F                  ELSE
+ 247  006F ~            ; NMI vektor — restart celeho testu.
+ 248  006F ~            nmi:    ld   a,PORT10_IDLE
+ 249  006F ~                    out  (PORT10),a
+ 250  006F ~                    xor  a
+ 251  006F ~                    out  (PORT3),a
+ 252  006F ~                    jp   0000H
+ 253  006F                  ENDIF
+ 254  006F
+ 255  006F              ; ============================================================
+ 256  006F              ; Faze 0 — test FBC0H-FFFFH (zasobnikovy blok + fyzicti sousede), v registrech
+ 257  006F              ;
+ 258  006F              ; Cely kod bezi pouze v registrech — zadny PUSH, POP, CALL ani RET.
+ 259  006F              ; Pouziva redukovanou sadu: fyzicky checkerboard (A5^A10) + March C-.
+ 260  006F              ; Rozsah FBC0-FFFF (1088 B) zajisti, ze i fyzicti sousede zasobniku maji
+ 261  006F              ; spravny vzor (jinak by checkerboard u okraje bloku coupling neodhalil).
+ 262  006F              ; Smycky pres >256 B: vzestupne pres preteceni HL na 0000H, sestupne pres
+ 263  006F              ; 16bit citac v DE (C zustava pro p0_fail, makro CHECKER_PATTERN nici jen A).
+ 264  006F              ; Chyba: [SERIAL: vypis] → blink_diag
+ 265  006F              ; OK:    nastavi SP=0000H a prejde do faze 1
+ 266  006F              ; ============================================================
+ 267  006F
+ 268  006F              phase0:
+ 269  006F                  IFDEF SERIAL
+ 270  006F 11 69 10             ld   de,MSG_BANNER
+ 271  0072 DD 21 79 00          ld   ix,phase0_p0hdr
+ 272  0076 C3 53 06             jp   SENDSTR_SF
+ 273  0079              phase0_p0hdr:
+ 274  0079 11 57 0F             ld   de,MSG_P0
+ 275  007C DD 21 83 00          ld   ix,phase0_tests
+ 276  0080 C3 53 06             jp   SENDSTR_SF
+ 277  0083                  ENDIF
+ 278  0083
+ 279  0083              phase0_tests:
+ 280  0083                      ; --- Fyzicky checkerboard A5^A10 (00H/FFH) ---
+ 281  0083 21 C0 FB             ld   hl,P0_START
+ 282  0086              p0_cb1_w:
+ 283  0086                      CHECKER_PATTERN
+ 283  0086 7C          >        ld   a,h
+ 283  0087 87          >        add  a,a
+ 283  0088 87          >        add  a,a
+ 283  0089 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+ 283  008A AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+ 283  008B E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+ 283  008D C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+ 283  008F 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+ 284  0090 77                   ld   (hl),a
+ 285  0091 23                   inc  hl
+ 286  0092 7C                   ld   a,h
+ 287  0093 B5                   or   l
+ 288  0094 20 F0                jr   nz,p0_cb1_w        ; az HL pretece na 0000H (za FFFFH)
+ 289  0096
+ 290  0096 21 C0 FB             ld   hl,P0_START
+ 291  0099              p0_cb1_v:
+ 292  0099                      CHECKER_PATTERN
+ 292  0099 7C          >        ld   a,h
+ 292  009A 87          >        add  a,a
+ 292  009B 87          >        add  a,a
+ 292  009C 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+ 292  009D AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+ 292  009E E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+ 292  00A0 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+ 292  00A2 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+ 293  00A3 4F                   ld   c,a                ; C = ocekavana hodnota
+ 294  00A4 7E                   ld   a,(hl)
+ 295  00A5 B9                   cp   c
+ 296  00A6 C2 52 01             jp   nz,p0_fail
+ 297  00A9 23                   inc  hl
+ 298  00AA 7C                   ld   a,h
+ 299  00AB B5                   or   l
+ 300  00AC 20 EB                jr   nz,p0_cb1_v
+ 301  00AE
+ 302  00AE                      ; --- Invertovany checkerboard ---
+ 303  00AE 21 C0 FB             ld   hl,P0_START
+ 304  00B1              p0_cb2_w:
+ 305  00B1                      CHECKER_PATTERN
+ 305  00B1 7C          >        ld   a,h
+ 305  00B2 87          >        add  a,a
+ 305  00B3 87          >        add  a,a
+ 305  00B4 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+ 305  00B5 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+ 305  00B6 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+ 305  00B8 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+ 305  00BA 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+ 306  00BB 2F                   cpl
+ 307  00BC 77                   ld   (hl),a
+ 308  00BD 23                   inc  hl
+ 309  00BE 7C                   ld   a,h
+ 310  00BF B5                   or   l
+ 311  00C0 20 EF                jr   nz,p0_cb2_w
+ 312  00C2
+ 313  00C2 21 C0 FB             ld   hl,P0_START
+ 314  00C5              p0_cb2_v:
+ 315  00C5                      CHECKER_PATTERN
+ 315  00C5 7C          >        ld   a,h
+ 315  00C6 87          >        add  a,a
+ 315  00C7 87          >        add  a,a
+ 315  00C8 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+ 315  00C9 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+ 315  00CA E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+ 315  00CC C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+ 315  00CE 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+ 316  00CF 2F                   cpl
+ 317  00D0 4F                   ld   c,a
+ 318  00D1 7E                   ld   a,(hl)
+ 319  00D2 B9                   cp   c
+ 320  00D3 C2 52 01             jp   nz,p0_fail
+ 321  00D6 23                   inc  hl
+ 322  00D7 7C                   ld   a,h
+ 323  00D8 B5                   or   l
+ 324  00D9 20 EA                jr   nz,p0_cb2_v
+ 325  00DB
+ 326  00DB                      ; --- Kratky March C- (6 prvku, 0=00H, 1=FFH) ---
+ 327  00DB
+ 328  00DB                      ; E1: (w0) vzestupne
+ 329  00DB 21 C0 FB             ld   hl,P0_START
+ 330  00DE 36 00        p0_m1:  ld   (hl),000H
+ 331  00E0 23                   inc  hl
+ 332  00E1 7C                   ld   a,h
+ 333  00E2 B5                   or   l
+ 334  00E3 20 F9                jr   nz,p0_m1
+ 335  00E5
+ 336  00E5                      ; E2: (r0,w1) vzestupne
+ 337  00E5 21 C0 FB             ld   hl,P0_START
+ 338  00E8 7E           p0_m2:  ld   a,(hl)
+ 339  00E9 B7                   or   a
+ 340  00EA 0E 00                ld   c,000H
+ 341  00EC C2 52 01             jp   nz,p0_fail
+ 342  00EF 36 FF                ld   (hl),0FFH
+ 343  00F1 23                   inc  hl
+ 344  00F2 7C                   ld   a,h
+ 345  00F3 B5                   or   l
+ 346  00F4 20 F2                jr   nz,p0_m2
+ 347  00F6
+ 348  00F6                      ; E3: (r1,w0) vzestupne
+ 349  00F6 21 C0 FB             ld   hl,P0_START
+ 350  00F9 7E           p0_m3:  ld   a,(hl)
+ 351  00FA FE FF                cp   0FFH
+ 352  00FC 0E FF                ld   c,0FFH
+ 353  00FE C2 52 01             jp   nz,p0_fail
+ 354  0101 36 00                ld   (hl),000H
+ 355  0103 23                   inc  hl
+ 356  0104 7C                   ld   a,h
+ 357  0105 B5                   or   l
+ 358  0106 20 F1                jr   nz,p0_m3
+ 359  0108
+ 360  0108                      ; E4: (r0,w1) sestupne — citac v DE (HL klesa od FFFFH)
+ 361  0108 21 FF FF             ld   hl,0FFFFH
+ 362  010B 11 40 04             ld   de,0FFFFH - P0_START + 1
+ 363  010E 7E           p0_m4:  ld   a,(hl)
+ 364  010F B7                   or   a
+ 365  0110 0E 00                ld   c,000H
+ 366  0112 C2 52 01             jp   nz,p0_fail
+ 367  0115 36 FF                ld   (hl),0FFH
+ 368  0117 2B                   dec  hl
+ 369  0118 1B                   dec  de
+ 370  0119 7A                   ld   a,d
+ 371  011A B3                   or   e
+ 372  011B 20 F1                jr   nz,p0_m4
+ 373  011D
+ 374  011D                      ; E5: (r1,w0) sestupne
+ 375  011D 21 FF FF             ld   hl,0FFFFH
+ 376  0120 11 40 04             ld   de,0FFFFH - P0_START + 1
+ 377  0123 7E           p0_m5:  ld   a,(hl)
+ 378  0124 FE FF                cp   0FFH
+ 379  0126 0E FF                ld   c,0FFH
+ 380  0128 C2 52 01             jp   nz,p0_fail
+ 381  012B 36 00                ld   (hl),000H
+ 382  012D 2B                   dec  hl
+ 383  012E 1B                   dec  de
+ 384  012F 7A                   ld   a,d
+ 385  0130 B3                   or   e
+ 386  0131 20 F0                jr   nz,p0_m5
+ 387  0133
+ 388  0133                      ; E6: (r0) vzestupne
+ 389  0133 21 C0 FB             ld   hl,P0_START
+ 390  0136 7E           p0_m6:  ld   a,(hl)
+ 391  0137 B7                   or   a
+ 392  0138 0E 00                ld   c,000H
+ 393  013A C2 52 01             jp   nz,p0_fail
+ 394  013D 23                   inc  hl
+ 395  013E 7C                   ld   a,h
+ 396  013F B5                   or   l
+ 397  0140 20 F4                jr   nz,p0_m6
+ 398  0142
+ 399  0142                      ; === Faze 0 OK: nastav zasobnik ===
+ 400  0142                  IFDEF SERIAL
+ 401  0142 11 6C 0F             ld   de,MSG_P0_OK
+ 402  0145 DD 21 4C 01          ld   ix,phase0_ok
+ 403  0149 C3 53 06             jp   SENDSTR_SF
+ 404  014C                  ENDIF
+ 405  014C              phase0_ok:
+ 406  014C 31 00 00             ld   sp,0000H       ; push → FFFF/FFFE, uvnitr overeneho bloku
+ 407  014F C3 59 07             jp   phase1
+ 408  0152
+ 409  0152              ; ============================================================
+ 410  0152              ; Faze 0: chybovy handler — BEZZASOBNIKOVY
+ 411  0152              ;
+ 412  0152              ; Vstup: HL=adresa chyby, C=ocekavana hodnota, A=ziskana hodnota
+ 413  0152              ;
+ 414  0152              ; Se SERIAL: vypise chybu seriove (EXX schovava data pred TX_BYTE),
+ 415  0152              ;            pak vycita bad_bits z B'^C' a skoci do blink_diag.
+ 416  0152              ; Bez SERIAL: rovnou spocita bad_bits (A XOR C) a skoci do blink_diag.
+ 417  0152              ; ============================================================
+ 418  0152
+ 419  0152              p0_fail:
+ 420  0152                  IFDEF SERIAL
+ 421  0152 47                   ld   b,a            ; uloz got do B, pak EXX: HL'=addr, B'=got, C'=exp
+ 422  0153 D9                   exx
+ 423  0154
+ 424  0154 11 71 0F             ld   de,MSG_P0ERR
+ 425  0157 DD 21 5E 01          ld   ix,p0f_ahi
+ 426  015B C3 53 06             jp   SENDSTR_SF
+ 427  015E
+ 428  015E              p0f_ahi:
+ 429  015E D9                   exx
+ 430  015F 7C                   ld   a,h
+ 431  0160 D9                   exx
+ 432  0161 DD 21 68 01          ld   ix,p0f_alo
+ 433  0165 C3 63 06             jp   SENDHEX8_SF
+ 434  0168
+ 435  0168              p0f_alo:
+ 436  0168 D9                   exx
+ 437  0169 7D                   ld   a,l
+ 438  016A D9                   exx
+ 439  016B DD 21 72 01          ld   ix,p0f_sp1
+ 440  016F C3 63 06             jp   SENDHEX8_SF
+ 441  0172
+ 442  0172              p0f_sp1:
+ 443  0172 3E 20                ld   a,' '
+ 444  0174 FD 21 7B 01          ld   iy,p0f_exp
+ 445  0178 C3 1E 06             jp   SENDBYTE_SF
+ 446  017B
+ 447  017B              p0f_exp:
+ 448  017B D9                   exx
+ 449  017C 79                   ld   a,c
+ 450  017D D9                   exx
+ 451  017E DD 21 85 01          ld   ix,p0f_sp2
+ 452  0182 C3 63 06             jp   SENDHEX8_SF
+ 453  0185
+ 454  0185              p0f_sp2:
+ 455  0185 3E 20                ld   a,' '
+ 456  0187 FD 21 8E 01          ld   iy,p0f_got
+ 457  018B C3 1E 06             jp   SENDBYTE_SF
+ 458  018E
+ 459  018E              p0f_got:
+ 460  018E D9                   exx
+ 461  018F 78                   ld   a,b
+ 462  0190 D9                   exx
+ 463  0191 DD 21 98 01          ld   ix,p0f_crlf
+ 464  0195 C3 63 06             jp   SENDHEX8_SF
+ 465  0198
+ 466  0198              p0f_crlf:
+ 467  0198 11 93 0F             ld   de,MSG_CRLF
+ 468  019B DD 21 A2 01          ld   ix,p0f_halting
+ 469  019F C3 53 06             jp   SENDSTR_SF
+ 470  01A2
+ 471  01A2              p0f_halting:
+ 472  01A2 11 80 0F             ld   de,MSG_HALT
+ 473  01A5 DD 21 AC 01          ld   ix,p0f_halt
+ 474  01A9 C3 53 06             jp   SENDSTR_SF
+ 475  01AC
+ 476  01AC              p0f_halt:
+ 477  01AC D9                   exx
+ 478  01AD 78                   ld   a,b                    ; B' = prijata hodnota
+ 479  01AE A9                   xor  c                      ; XOR C' (ocekavana) = chybne bity
+ 480  01AF C3 B2 01             jp   blink_diag
+ 481  01B2                  ELSE
+ 482  01B2 ~                    xor  c                      ; A (=got) XOR C (=expected) = chybne bity
+ 483  01B2 ~                    jp   blink_diag
+ 484  01B2                  ENDIF
+ 485  01B2
+ 486  01B2              ; ============================================================
+ 487  01B2              ; Blikaci/pipaci diagnostika chybnych bitu.
+ 488  01B2              ;
+ 489  01B2              ; Vstup: A = bad_bits (bit n=1 → vadny DRAM cip n). Nikdy nevrati.
+ 490  01B2              ; Smycka: 8 bitu od LSB po MSB, pak 2 s pauza, dokola.
+ 491  01B2              ;   Spravny bit (0): ton 7 + zelena LED, 0,3 s
+ 492  01B2              ;   Spatny  bit (1): ton 3 + zluta LED,  0,3 s
+ 493  01B2              ;   Mezera mezi bity: 0,5 s ticho
+ 494  01B2              ;   Pauza mezi cykly: 2 s ticho
+ 495  01B2              ; Pouziva D (rotujici bad_bits), E (citac bitu), H (citac pauzy), BC+A (delay).
+ 496  01B2              ; ============================================================
+ 497  01B2
+ 498  01B2              blink_diag:
+ 499  01B2 57                   ld   d,a                    ; D = bad_bits (po 8x RRCA = original)
+ 500  01B3                  IFDEF RETENTION
+ 501  01B3 AF                   xor  a
+ 502  01B4 DD 6F                ld   ixl,a                  ; P0-P5: IXL=0 -> zadna hlavicka (P6 skace na _outer s k+1)
+ 503  01B6                  ENDIF
+ 504  01B6              blink_diag_outer:
+ 505  01B6                  IFDEF RETENTION
+ 506  01B6                      ; --- hlavicka retencniho sweepu: (IXL)x obe LED naraz = poradove cislo kroku (k+1) ---
+ 507  01B6                      ; Obe LED soucasne = stav, ktery se v datove fazi (green XOR yellow) nikdy neobjevi.
+ 508  01B6 DD 7D                ld   a,ixl
+ 509  01B8 B7                   or   a
+ 510  01B9 28 24                jr   z,blink_diag_nohdr     ; IXL=0 -> preskoc hlavicku (P0-P5)
+ 511  01BB 5F                   ld   e,a                    ; E = pocet bliknuti (= k+1)
+ 512  01BC              blink_diag_hdr:
+ 513  01BC 3E AC                ld   a,P6_BOTH              ; obe LED on + ton 5
+ 514  01BE D3 0A                out  (PORT10),a
+ 515  01C0 01 1F 4B             ld   bc,19231               ; ~0,25 s (26 T/iter)
+ 516  01C3              blink_diag_h1:
+ 517  01C3 0B                   dec  bc
+ 518  01C4 78                   ld   a,b
+ 519  01C5 B1                   or   c
+ 520  01C6 20 FB                jr   nz,blink_diag_h1
+ 521  01C8 3E 0F                ld   a,PORT10_IDLE
+ 522  01CA D3 0A                out  (PORT10),a
+ 523  01CC 01 1F 4B             ld   bc,19231               ; ~0,25 s mezera
+ 524  01CF              blink_diag_h2:
+ 525  01CF 0B                   dec  bc
+ 526  01D0 78                   ld   a,b
+ 527  01D1 B1                   or   c
+ 528  01D2 20 FB                jr   nz,blink_diag_h2
+ 529  01D4 1D                   dec  e
+ 530  01D5 20 E5                jr   nz,blink_diag_hdr
+ 531  01D7 01 3E 96             ld   bc,38462               ; ~0,5 s oddelovac pred datovymi bity
+ 532  01DA              blink_diag_h3:
+ 533  01DA 0B                   dec  bc
+ 534  01DB 78                   ld   a,b
+ 535  01DC B1                   or   c
+ 536  01DD 20 FB                jr   nz,blink_diag_h3
+ 537  01DF              blink_diag_nohdr:
+ 538  01DF                  ENDIF
+ 539  01DF 1E 08                ld   e,8                    ; E = pocitadlo bitu
+ 540  01E1              blink_diag_bit:
+ 541  01E1 7A                   ld   a,d
+ 542  01E2 0F                   rrca                        ; bit0 → carry, A = rotovana kopie
+ 543  01E3 57                   ld   d,a
+ 544  01E4 38 04                jr   c,blink_diag_bad
+ 545  01E6 3E EE                ld   a,BLINK_GOOD           ; spravny bit: ton 7 + zelena
+ 546  01E8 18 02                jr   blink_diag_beep
+ 547  01EA              blink_diag_bad:
+ 548  01EA 3E 6D                ld   a,BLINK_BAD            ; spatny bit: ton 3 + zluta
+ 549  01EC              blink_diag_beep:
+ 550  01EC D3 0A                out  (PORT10),a
+ 551  01EE 01 25 5A             ld   bc,23077               ; ~0,3 s @ 2 MHz (26 T/iter)
+ 552  01F1              blink_diag_d3:
+ 553  01F1 0B                   dec  bc
+ 554  01F2 78                   ld   a,b
+ 555  01F3 B1                   or   c
+ 556  01F4 20 FB                jr   nz,blink_diag_d3
+ 557  01F6 3E 0F                ld   a,PORT10_IDLE
+ 558  01F8 D3 0A                out  (PORT10),a
+ 559  01FA 01 3E 96             ld   bc,38462               ; ~0,5 s mezera
+ 560  01FD              blink_diag_d5:
+ 561  01FD 0B                   dec  bc
+ 562  01FE 78                   ld   a,b
+ 563  01FF B1                   or   c
+ 564  0200 20 FB                jr   nz,blink_diag_d5
+ 565  0202 1D                   dec  e
+ 566  0203 20 DC                jr   nz,blink_diag_bit
+ 567  0205                      ; 2 s pauza (4 x ~0,5 s)
+ 568  0205 26 04                ld   h,4
+ 569  0207              blink_diag_d2:
+ 570  0207 01 3E 96             ld   bc,38462
+ 571  020A              blink_diag_d2i:
+ 572  020A 0B                   dec  bc
+ 573  020B 78                   ld   a,b
+ 574  020C B1                   or   c
+ 575  020D 20 FB                jr   nz,blink_diag_d2i
+ 576  020F 25                   dec  h
+ 577  0210 20 F5                jr   nz,blink_diag_d2
+ 578  0212 18 A2                jr   blink_diag_outer
+ 579  0214
+ 580  0214              ; ============================================================
+ 581  0214              ; P6 — Retencni test DRAM (R-starvation). Jen s prepinacem RETENTION.
+ 582  0214              ;
+ 583  0214              ; Spousti se RUCNE pres NMI az PO zobrazeni vysledku P0-P5 (blink_diag).
+ 584  0214              ; Bezi z ROM, VEN=0, BEZZASOBNIKOVE. Zamerne nici RAM, proto nesmi byt
+ 585  0214              ; soucasti retezce P0-P5.
+ 586  0214              ;
+ 587  0214              ; Princip (viz docs/dram_fault_models.md sekce 5): zapis vzor -> "vyhladov"
+ 588  0214              ; refresh registr R po dobu T (drzime R pevne -> regeneruje jen ~6 radku,
+ 589  0214              ; zbytek matice ztraci naboj) -> precti zpet. Bunky, ktere do T ztratily
+ 590  0214              ; obsah, jsou retencne slabe.
+ 591  0214              ;
+ 592  0214              ; Matice 8 cyklu = vzor {00,FF} x starve_val {0,64} x region {4000-FFFF, 0000-3FFF}
+ 593  0214              ; pri JEDNE periode dane krokem k (IXH). Perioda = 2 ms << k; kazdy dalsi NMI po
+ 594  0214              ; vysledcich k++ (clamp na P6_KMAX) -> exponencialni sweep doby hladoveni. Dva
+ 595  0214              ; starve_val pokryji vsech 128 radku (kazdy prubeh hladovi vse krome SV..SV+6).
+ 596  0214              ; Chyby ze vsech cyklu -> IXL -> blink_diag; k+1 hlavickovych bliknuti indikuje krok.
+ 597  0214              ;
+ 598  0214              ; Vnitrni starve smycka (ld r,a) resetuje R kazdych 39 T -> refresh okno zustava 7
+ 599  0214              ; radku i pro dlouhe periody; delka se rizne vnejsim citacem HL=2^k (nested), ne
+ 600  0214              ; prodlouzenim tela (to by okno rozsirilo).
+ 601  0214              ;
+ 602  0214              ; Region 0000-3FFF je pri MP1=0 prekryt ROM, proto pres stub zkopirovany do
+ 603  0214              ; 8000H, ktery prepne MP1=1, provede fill/compare a vrati se do ROM.
+ 604  0214              ; Pozn.: hladoveni bezi z ROM (MP1=0), do 0000-3FFF nikdo nesaha a stub nebezi
+ 605  0214              ; -> starvace 0000-3FFF je cista a uplna (stejne jako 4000-FFFF). compare-stub
+ 606  0214              ; bezi az PO hladoveni, takze probehle hladoveni nijak nezkresluje. NMI behem
+ 607  0214              ; kratkych oken MP1=1 muze spadnout (akceptovany kompromis).
+ 608  0214              ; ============================================================
+ 609  0214
+ 610  0214                  IFDEF RETENTION
+ 611  0214
+ 612  0214              P6_SV0      EQU 0           ; starve pass 1: R drzi radky 0..6
+ 613  0214              P6_SV1      EQU 64          ; starve pass 2: R drzi radky 64..70 (kryje slepe misto)
+ 614  0214              P6_INNER    EQU 103         ; vnitrni citac = ~2 ms baze (39 T/iter @ 2 MHz)
+ 615  0214              P6_KMAX     EQU 14          ; strop sweepu: perioda 2 ms<<14 = 32,8 s (HL=2^14=16384)
+ 616  0214              P6_STUB     EQU 08000H      ; kam se kopiruji fill/compare stuby (RAM)
+ 617  0214              P6_BOTH     EQU 0ACH        ; hlavicka blink_diag: obe LED on + ton 5 (odlisny od 7/3)
+ 618  0214
+ 619  0214              ; P6_HIGH: jeden cyklus pro region 4000-FFFF (cely z ROM).
+ 620  0214              ; SERIAL: announce radku, po teste re-arm SP a tisk chybnych bitu cyklu (B).
+ 621  0214                  MACRO P6_HIGH patt, sv
+ 622  0214 ~                IFDEF SERIAL
+ 623  0214 ~                    ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
+ 624  0214 ~                    call SENDSTR
+ 625  0214 ~                    ld   a,patt
+ 626  0214 ~                    call SENDHEX8
+ 627  0214 ~                    ld   de,MSG_P6_SV           ; " SV"
+ 628  0214 ~                    call SENDSTR
+ 629  0214 ~                    ld   a,sv
+ 630  0214 ~                    call SENDHEX8
+ 631  0214 ~                    ld   de,MSG_P6_K            ; " k="
+ 632  0214 ~                    call SENDSTR
+ 633  0214 ~                    ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 634  0214 ~                    call SENDHEX8
+ 635  0214 ~                ENDIF
+ 636  0214 ~                    ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
+ 637  0214 ~                    ld   c,patt
+ 638  0214 ~            .f:     ld   (hl),c
+ 639  0214 ~                    inc  hl
+ 640  0214 ~                    ld   a,h
+ 641  0214 ~                    or   l
+ 642  0214 ~                    jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+ 643  0214 ~                    ld   c,sv                   ; --- starve (nested: HL=2^k vnejsi, DE=103 vnitrni) ---
+ 644  0214 ~                    ld   a,ixh                  ; A = k
+ 645  0214 ~                    ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 646  0214 ~                    or   a
+ 647  0214 ~                    jr   z,.o                   ; k=0 -> HL=1
+ 648  0214 ~            .sh:    add  hl,hl
+ 649  0214 ~                    dec  a
+ 650  0214 ~                    jr   nz,.sh
+ 651  0214 ~            .o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 652  0214 ~            .s:     ld   a,c
+ 653  0214 ~                    ld   r,a
+ 654  0214 ~                    dec  de
+ 655  0214 ~                    ld   a,d
+ 656  0214 ~                    or   e
+ 657  0214 ~                    jr   nz,.s
+ 658  0214 ~                    dec  hl                     ; vnejsi--
+ 659  0214 ~                    ld   a,h
+ 660  0214 ~                    or   l
+ 661  0214 ~                    jr   nz,.o
+ 662  0214 ~                    ld   hl,HIGH_START          ; compare 4000-FFFF
+ 663  0214 ~                    ld   c,patt
+ 664  0214 ~                    ld   b,0                    ; B = chybne bity tohoto cyklu
+ 665  0214 ~            .c:     ld   a,(hl)
+ 666  0214 ~                    xor  c                      ; chybne bity bajtu (0 = OK)
+ 667  0214 ~                    or   b
+ 668  0214 ~                    ld   b,a                    ; B |= chybne bity
+ 669  0214 ~                    inc  hl
+ 670  0214 ~                    ld   a,h
+ 671  0214 ~                    or   l
+ 672  0214 ~                    jr   nz,.c
+ 673  0214 ~                    ld   a,ixl                  ; akumuluj cyklus do IXL
+ 674  0214 ~                    or   b
+ 675  0214 ~                    ld   ixl,a
+ 676  0214 ~                IFDEF SERIAL
+ 677  0214 ~                    ld   sp,0000H               ; re-arm zasobniku (FFC0-FFFF prepsano fillem)
+ 678  0214 ~                    ld   de,MSG_P6_BITS         ; " bits="
+ 679  0214 ~                    call SENDSTR
+ 680  0214 ~                    ld   a,b
+ 681  0214 ~                    call SENDHEX8
+ 682  0214 ~                    call SENDCRLF
+ 683  0214 ~                ENDIF
+ 684  0214                  ENDM
+ 685  0214
+ 686  0214              ; P6_LOW: jeden cyklus pro region 0000-3FFF (pres stub na 8000H, MP1=1).
+ 687  0214              ; cmpstub vraci chybne bity cyklu v B; SERIAL announce + tisk jako P6_HIGH.
+ 688  0214                  MACRO P6_LOW patt, sv
+ 689  0214 ~                IFDEF SERIAL
+ 690  0214 ~                    ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
+ 691  0214 ~                    call SENDSTR
+ 692  0214 ~                    ld   a,patt
+ 693  0214 ~                    call SENDHEX8
+ 694  0214 ~                    ld   de,MSG_P6_SV           ; " SV"
+ 695  0214 ~                    call SENDSTR
+ 696  0214 ~                    ld   a,sv
+ 697  0214 ~                    call SENDHEX8
+ 698  0214 ~                    ld   de,MSG_P6_K            ; " k="
+ 699  0214 ~                    call SENDSTR
+ 700  0214 ~                    ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 701  0214 ~                    call SENDHEX8
+ 702  0214 ~                ENDIF
+ 703  0214 ~                    ld   hl,p6_fillstub         ; fill-stub -> 8000H
+ 704  0214 ~                    ld   de,P6_STUB
+ 705  0214 ~                    ld   bc,p6_fillstub_end-p6_fillstub
+ 706  0214 ~                    ldir
+ 707  0214 ~                    ld   c,patt                 ; C=vzor, DE=navrat do ROM
+ 708  0214 ~                    ld   de,.r1
+ 709  0214 ~                    jp   P6_STUB
+ 710  0214 ~            .r1:    ld   c,sv                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
+ 711  0214 ~                    ld   a,ixh                  ; A = k
+ 712  0214 ~                    ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 713  0214 ~                    or   a
+ 714  0214 ~                    jr   z,.o                   ; k=0 -> HL=1
+ 715  0214 ~            .sh:    add  hl,hl
+ 716  0214 ~                    dec  a
+ 717  0214 ~                    jr   nz,.sh
+ 718  0214 ~            .o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 719  0214 ~            .s:     ld   a,c
+ 720  0214 ~                    ld   r,a
+ 721  0214 ~                    dec  de
+ 722  0214 ~                    ld   a,d
+ 723  0214 ~                    or   e
+ 724  0214 ~                    jr   nz,.s
+ 725  0214 ~                    dec  hl                     ; vnejsi--
+ 726  0214 ~                    ld   a,h
+ 727  0214 ~                    or   l
+ 728  0214 ~                    jr   nz,.o
+ 729  0214 ~                    ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
+ 730  0214 ~                    ld   de,P6_STUB
+ 731  0214 ~                    ld   bc,p6_cmpstub_end-p6_cmpstub
+ 732  0214 ~                    ldir
+ 733  0214 ~                    ld   c,patt
+ 734  0214 ~                    ld   de,.r2
+ 735  0214 ~                    jp   P6_STUB
+ 736  0214 ~            .r2:    ld   a,ixl                  ; cmpstub vratil chybne bity cyklu v B -> IXL
+ 737  0214 ~                    or   b
+ 738  0214 ~                    ld   ixl,a
+ 739  0214 ~                IFDEF SERIAL
+ 740  0214 ~                    ld   sp,0000H               ; re-arm zasobniku
+ 741  0214 ~                    ld   de,MSG_P6_BITS         ; " bits="
+ 742  0214 ~                    call SENDSTR
+ 743  0214 ~                    ld   a,b
+ 744  0214 ~                    call SENDHEX8
+ 745  0214 ~                    call SENDCRLF
+ 746  0214 ~                ENDIF
+ 747  0214                  ENDM
+ 748  0214
+ 749  0214              p6_retention:
+ 750  0214 FD 21 14 02          ld   iy,p6_retention        ; dalsi NMI (po vysledcich) = dalsi krok sweepu
+ 751  0218 AF                   xor  a
+ 752  0219 DD 6F                ld   ixl,a                  ; IXL = 0 (akumulator chyb); IXH (=krok k) zustava!
+ 753  021B                  IFDEF SERIAL
+ 754  021B 31 00 00             ld   sp,0000H               ; zasobnik pro tisk (vrchol RAM)
+ 755  021E 11 17 10             ld   de,MSG_P6_BANNER1      ; "P6 DRAM Retention test with 2^"
+ 756  0221 CD F1 06             call SENDSTR
+ 757  0224 DD 7C                ld   a,ixh                  ; k
+ 758  0226 3C                   inc  a                      ; n = k+1 (perioda = 2 ms<<k = 2^n ms)
+ 759  0227 CD 30 07             call SENDDEC                ; desitkove, bez vedouci nuly (n az do 15)
+ 760  022A 11 36 10             ld   de,MSG_P6_BANNER2      ; " ms"
+ 761  022D CD F1 06             call SENDSTR
+ 762  0230                  ENDIF
+ 763  0230
+ 764  0230                      P6_HIGH 000H, P6_SV0
+ 764  0230             >    IFDEF SERIAL
+ 764  0230 11 3C 10    >        ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
+ 764  0233 CD F1 06    >        call SENDSTR
+ 764  0236 3E 00       >        ld   a,000H
+ 764  0238 CD 00 07    >        call SENDHEX8
+ 764  023B 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 764  023E CD F1 06    >        call SENDSTR
+ 764  0241 3E 00       >        ld   a,P6_SV0
+ 764  0243 CD 00 07    >        call SENDHEX8
+ 764  0246 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 764  0249 CD F1 06    >        call SENDSTR
+ 764  024C DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 764  024E CD 00 07    >        call SENDHEX8
+ 764  0251             >    ENDIF
+ 764  0251 21 00 40    >        ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
+ 764  0254 0E 00       >        ld   c,000H
+ 764  0256 71          >.f:     ld   (hl),c
+ 764  0257 23          >        inc  hl
+ 764  0258 7C          >        ld   a,h
+ 764  0259 B5          >        or   l
+ 764  025A 20 FA       >        jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+ 764  025C 0E 00       >        ld   c,P6_SV0                   ; --- starve (nested: HL=2^k vnejsi, DE=103 vnitrni) ---
+ 764  025E DD 7C       >        ld   a,ixh                  ; A = k
+ 764  0260 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 764  0263 B7          >        or   a
+ 764  0264 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 764  0266 29          >.sh:    add  hl,hl
+ 764  0267 3D          >        dec  a
+ 764  0268 20 FC       >        jr   nz,.sh
+ 764  026A 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 764  026D 79          >.s:     ld   a,c
+ 764  026E ED 4F       >        ld   r,a
+ 764  0270 1B          >        dec  de
+ 764  0271 7A          >        ld   a,d
+ 764  0272 B3          >        or   e
+ 764  0273 20 F8       >        jr   nz,.s
+ 764  0275 2B          >        dec  hl                     ; vnejsi--
+ 764  0276 7C          >        ld   a,h
+ 764  0277 B5          >        or   l
+ 764  0278 20 F0       >        jr   nz,.o
+ 764  027A 21 00 40    >        ld   hl,HIGH_START          ; compare 4000-FFFF
+ 764  027D 0E 00       >        ld   c,000H
+ 764  027F 06 00       >        ld   b,0                    ; B = chybne bity tohoto cyklu
+ 764  0281 7E          >.c:     ld   a,(hl)
+ 764  0282 A9          >        xor  c                      ; chybne bity bajtu (0 = OK)
+ 764  0283 B0          >        or   b
+ 764  0284 47          >        ld   b,a                    ; B |= chybne bity
+ 764  0285 23          >        inc  hl
+ 764  0286 7C          >        ld   a,h
+ 764  0287 B5          >        or   l
+ 764  0288 20 F7       >        jr   nz,.c
+ 764  028A DD 7D       >        ld   a,ixl                  ; akumuluj cyklus do IXL
+ 764  028C B0          >        or   b
+ 764  028D DD 6F       >        ld   ixl,a
+ 764  028F             >    IFDEF SERIAL
+ 764  028F 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku (FFC0-FFFF prepsano fillem)
+ 764  0292 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 764  0295 CD F1 06    >        call SENDSTR
+ 764  0298 78          >        ld   a,b
+ 764  0299 CD 00 07    >        call SENDHEX8
+ 764  029C CD 50 07    >        call SENDCRLF
+ 764  029F             >    ENDIF
+ 765  029F                      P6_HIGH 000H, P6_SV1
+ 765  029F             >    IFDEF SERIAL
+ 765  029F 11 3C 10    >        ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
+ 765  02A2 CD F1 06    >        call SENDSTR
+ 765  02A5 3E 00       >        ld   a,000H
+ 765  02A7 CD 00 07    >        call SENDHEX8
+ 765  02AA 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 765  02AD CD F1 06    >        call SENDSTR
+ 765  02B0 3E 40       >        ld   a,P6_SV1
+ 765  02B2 CD 00 07    >        call SENDHEX8
+ 765  02B5 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 765  02B8 CD F1 06    >        call SENDSTR
+ 765  02BB DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 765  02BD CD 00 07    >        call SENDHEX8
+ 765  02C0             >    ENDIF
+ 765  02C0 21 00 40    >        ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
+ 765  02C3 0E 00       >        ld   c,000H
+ 765  02C5 71          >.f:     ld   (hl),c
+ 765  02C6 23          >        inc  hl
+ 765  02C7 7C          >        ld   a,h
+ 765  02C8 B5          >        or   l
+ 765  02C9 20 FA       >        jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+ 765  02CB 0E 40       >        ld   c,P6_SV1                   ; --- starve (nested: HL=2^k vnejsi, DE=103 vnitrni) ---
+ 765  02CD DD 7C       >        ld   a,ixh                  ; A = k
+ 765  02CF 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 765  02D2 B7          >        or   a
+ 765  02D3 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 765  02D5 29          >.sh:    add  hl,hl
+ 765  02D6 3D          >        dec  a
+ 765  02D7 20 FC       >        jr   nz,.sh
+ 765  02D9 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 765  02DC 79          >.s:     ld   a,c
+ 765  02DD ED 4F       >        ld   r,a
+ 765  02DF 1B          >        dec  de
+ 765  02E0 7A          >        ld   a,d
+ 765  02E1 B3          >        or   e
+ 765  02E2 20 F8       >        jr   nz,.s
+ 765  02E4 2B          >        dec  hl                     ; vnejsi--
+ 765  02E5 7C          >        ld   a,h
+ 765  02E6 B5          >        or   l
+ 765  02E7 20 F0       >        jr   nz,.o
+ 765  02E9 21 00 40    >        ld   hl,HIGH_START          ; compare 4000-FFFF
+ 765  02EC 0E 00       >        ld   c,000H
+ 765  02EE 06 00       >        ld   b,0                    ; B = chybne bity tohoto cyklu
+ 765  02F0 7E          >.c:     ld   a,(hl)
+ 765  02F1 A9          >        xor  c                      ; chybne bity bajtu (0 = OK)
+ 765  02F2 B0          >        or   b
+ 765  02F3 47          >        ld   b,a                    ; B |= chybne bity
+ 765  02F4 23          >        inc  hl
+ 765  02F5 7C          >        ld   a,h
+ 765  02F6 B5          >        or   l
+ 765  02F7 20 F7       >        jr   nz,.c
+ 765  02F9 DD 7D       >        ld   a,ixl                  ; akumuluj cyklus do IXL
+ 765  02FB B0          >        or   b
+ 765  02FC DD 6F       >        ld   ixl,a
+ 765  02FE             >    IFDEF SERIAL
+ 765  02FE 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku (FFC0-FFFF prepsano fillem)
+ 765  0301 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 765  0304 CD F1 06    >        call SENDSTR
+ 765  0307 78          >        ld   a,b
+ 765  0308 CD 00 07    >        call SENDHEX8
+ 765  030B CD 50 07    >        call SENDCRLF
+ 765  030E             >    ENDIF
+ 766  030E                      P6_LOW  000H, P6_SV0
+ 766  030E             >    IFDEF SERIAL
+ 766  030E 11 4B 10    >        ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
+ 766  0311 CD F1 06    >        call SENDSTR
+ 766  0314 3E 00       >        ld   a,000H
+ 766  0316 CD 00 07    >        call SENDHEX8
+ 766  0319 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 766  031C CD F1 06    >        call SENDSTR
+ 766  031F 3E 00       >        ld   a,P6_SV0
+ 766  0321 CD 00 07    >        call SENDHEX8
+ 766  0324 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 766  0327 CD F1 06    >        call SENDSTR
+ 766  032A DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 766  032C CD 00 07    >        call SENDHEX8
+ 766  032F             >    ENDIF
+ 766  032F 21 F1 05    >        ld   hl,p6_fillstub         ; fill-stub -> 8000H
+ 766  0332 11 00 80    >        ld   de,P6_STUB
+ 766  0335 01 14 00    >        ld   bc,p6_fillstub_end-p6_fillstub
+ 766  0338 ED B0       >        ldir
+ 766  033A 0E 00       >        ld   c,000H                 ; C=vzor, DE=navrat do ROM
+ 766  033C 11 42 03    >        ld   de,.r1
+ 766  033F C3 00 80    >        jp   P6_STUB
+ 766  0342 0E 00       >.r1:    ld   c,P6_SV0                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
+ 766  0344 DD 7C       >        ld   a,ixh                  ; A = k
+ 766  0346 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 766  0349 B7          >        or   a
+ 766  034A 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 766  034C 29          >.sh:    add  hl,hl
+ 766  034D 3D          >        dec  a
+ 766  034E 20 FC       >        jr   nz,.sh
+ 766  0350 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 766  0353 79          >.s:     ld   a,c
+ 766  0354 ED 4F       >        ld   r,a
+ 766  0356 1B          >        dec  de
+ 766  0357 7A          >        ld   a,d
+ 766  0358 B3          >        or   e
+ 766  0359 20 F8       >        jr   nz,.s
+ 766  035B 2B          >        dec  hl                     ; vnejsi--
+ 766  035C 7C          >        ld   a,h
+ 766  035D B5          >        or   l
+ 766  035E 20 F0       >        jr   nz,.o
+ 766  0360 21 05 06    >        ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
+ 766  0363 11 00 80    >        ld   de,P6_STUB
+ 766  0366 01 19 00    >        ld   bc,p6_cmpstub_end-p6_cmpstub
+ 766  0369 ED B0       >        ldir
+ 766  036B 0E 00       >        ld   c,000H
+ 766  036D 11 73 03    >        ld   de,.r2
+ 766  0370 C3 00 80    >        jp   P6_STUB
+ 766  0373 DD 7D       >.r2:    ld   a,ixl                  ; cmpstub vratil chybne bity cyklu v B -> IXL
+ 766  0375 B0          >        or   b
+ 766  0376 DD 6F       >        ld   ixl,a
+ 766  0378             >    IFDEF SERIAL
+ 766  0378 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku
+ 766  037B 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 766  037E CD F1 06    >        call SENDSTR
+ 766  0381 78          >        ld   a,b
+ 766  0382 CD 00 07    >        call SENDHEX8
+ 766  0385 CD 50 07    >        call SENDCRLF
+ 766  0388             >    ENDIF
+ 767  0388                      P6_LOW  000H, P6_SV1
+ 767  0388             >    IFDEF SERIAL
+ 767  0388 11 4B 10    >        ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
+ 767  038B CD F1 06    >        call SENDSTR
+ 767  038E 3E 00       >        ld   a,000H
+ 767  0390 CD 00 07    >        call SENDHEX8
+ 767  0393 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 767  0396 CD F1 06    >        call SENDSTR
+ 767  0399 3E 40       >        ld   a,P6_SV1
+ 767  039B CD 00 07    >        call SENDHEX8
+ 767  039E 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 767  03A1 CD F1 06    >        call SENDSTR
+ 767  03A4 DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 767  03A6 CD 00 07    >        call SENDHEX8
+ 767  03A9             >    ENDIF
+ 767  03A9 21 F1 05    >        ld   hl,p6_fillstub         ; fill-stub -> 8000H
+ 767  03AC 11 00 80    >        ld   de,P6_STUB
+ 767  03AF 01 14 00    >        ld   bc,p6_fillstub_end-p6_fillstub
+ 767  03B2 ED B0       >        ldir
+ 767  03B4 0E 00       >        ld   c,000H                 ; C=vzor, DE=navrat do ROM
+ 767  03B6 11 BC 03    >        ld   de,.r1
+ 767  03B9 C3 00 80    >        jp   P6_STUB
+ 767  03BC 0E 40       >.r1:    ld   c,P6_SV1                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
+ 767  03BE DD 7C       >        ld   a,ixh                  ; A = k
+ 767  03C0 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 767  03C3 B7          >        or   a
+ 767  03C4 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 767  03C6 29          >.sh:    add  hl,hl
+ 767  03C7 3D          >        dec  a
+ 767  03C8 20 FC       >        jr   nz,.sh
+ 767  03CA 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 767  03CD 79          >.s:     ld   a,c
+ 767  03CE ED 4F       >        ld   r,a
+ 767  03D0 1B          >        dec  de
+ 767  03D1 7A          >        ld   a,d
+ 767  03D2 B3          >        or   e
+ 767  03D3 20 F8       >        jr   nz,.s
+ 767  03D5 2B          >        dec  hl                     ; vnejsi--
+ 767  03D6 7C          >        ld   a,h
+ 767  03D7 B5          >        or   l
+ 767  03D8 20 F0       >        jr   nz,.o
+ 767  03DA 21 05 06    >        ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
+ 767  03DD 11 00 80    >        ld   de,P6_STUB
+ 767  03E0 01 19 00    >        ld   bc,p6_cmpstub_end-p6_cmpstub
+ 767  03E3 ED B0       >        ldir
+ 767  03E5 0E 00       >        ld   c,000H
+ 767  03E7 11 ED 03    >        ld   de,.r2
+ 767  03EA C3 00 80    >        jp   P6_STUB
+ 767  03ED DD 7D       >.r2:    ld   a,ixl                  ; cmpstub vratil chybne bity cyklu v B -> IXL
+ 767  03EF B0          >        or   b
+ 767  03F0 DD 6F       >        ld   ixl,a
+ 767  03F2             >    IFDEF SERIAL
+ 767  03F2 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku
+ 767  03F5 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 767  03F8 CD F1 06    >        call SENDSTR
+ 767  03FB 78          >        ld   a,b
+ 767  03FC CD 00 07    >        call SENDHEX8
+ 767  03FF CD 50 07    >        call SENDCRLF
+ 767  0402             >    ENDIF
+ 768  0402                      P6_HIGH 0FFH, P6_SV0
+ 768  0402             >    IFDEF SERIAL
+ 768  0402 11 3C 10    >        ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
+ 768  0405 CD F1 06    >        call SENDSTR
+ 768  0408 3E FF       >        ld   a,0FFH
+ 768  040A CD 00 07    >        call SENDHEX8
+ 768  040D 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 768  0410 CD F1 06    >        call SENDSTR
+ 768  0413 3E 00       >        ld   a,P6_SV0
+ 768  0415 CD 00 07    >        call SENDHEX8
+ 768  0418 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 768  041B CD F1 06    >        call SENDSTR
+ 768  041E DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 768  0420 CD 00 07    >        call SENDHEX8
+ 768  0423             >    ENDIF
+ 768  0423 21 00 40    >        ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
+ 768  0426 0E FF       >        ld   c,0FFH
+ 768  0428 71          >.f:     ld   (hl),c
+ 768  0429 23          >        inc  hl
+ 768  042A 7C          >        ld   a,h
+ 768  042B B5          >        or   l
+ 768  042C 20 FA       >        jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+ 768  042E 0E 00       >        ld   c,P6_SV0                   ; --- starve (nested: HL=2^k vnejsi, DE=103 vnitrni) ---
+ 768  0430 DD 7C       >        ld   a,ixh                  ; A = k
+ 768  0432 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 768  0435 B7          >        or   a
+ 768  0436 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 768  0438 29          >.sh:    add  hl,hl
+ 768  0439 3D          >        dec  a
+ 768  043A 20 FC       >        jr   nz,.sh
+ 768  043C 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 768  043F 79          >.s:     ld   a,c
+ 768  0440 ED 4F       >        ld   r,a
+ 768  0442 1B          >        dec  de
+ 768  0443 7A          >        ld   a,d
+ 768  0444 B3          >        or   e
+ 768  0445 20 F8       >        jr   nz,.s
+ 768  0447 2B          >        dec  hl                     ; vnejsi--
+ 768  0448 7C          >        ld   a,h
+ 768  0449 B5          >        or   l
+ 768  044A 20 F0       >        jr   nz,.o
+ 768  044C 21 00 40    >        ld   hl,HIGH_START          ; compare 4000-FFFF
+ 768  044F 0E FF       >        ld   c,0FFH
+ 768  0451 06 00       >        ld   b,0                    ; B = chybne bity tohoto cyklu
+ 768  0453 7E          >.c:     ld   a,(hl)
+ 768  0454 A9          >        xor  c                      ; chybne bity bajtu (0 = OK)
+ 768  0455 B0          >        or   b
+ 768  0456 47          >        ld   b,a                    ; B |= chybne bity
+ 768  0457 23          >        inc  hl
+ 768  0458 7C          >        ld   a,h
+ 768  0459 B5          >        or   l
+ 768  045A 20 F7       >        jr   nz,.c
+ 768  045C DD 7D       >        ld   a,ixl                  ; akumuluj cyklus do IXL
+ 768  045E B0          >        or   b
+ 768  045F DD 6F       >        ld   ixl,a
+ 768  0461             >    IFDEF SERIAL
+ 768  0461 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku (FFC0-FFFF prepsano fillem)
+ 768  0464 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 768  0467 CD F1 06    >        call SENDSTR
+ 768  046A 78          >        ld   a,b
+ 768  046B CD 00 07    >        call SENDHEX8
+ 768  046E CD 50 07    >        call SENDCRLF
+ 768  0471             >    ENDIF
+ 769  0471                      P6_HIGH 0FFH, P6_SV1
+ 769  0471             >    IFDEF SERIAL
+ 769  0471 11 3C 10    >        ld   de,MSG_P6R_HI          ; "P6 4000-FFFF p" (SP plati z predch. re-armu / vstupu)
+ 769  0474 CD F1 06    >        call SENDSTR
+ 769  0477 3E FF       >        ld   a,0FFH
+ 769  0479 CD 00 07    >        call SENDHEX8
+ 769  047C 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 769  047F CD F1 06    >        call SENDSTR
+ 769  0482 3E 40       >        ld   a,P6_SV1
+ 769  0484 CD 00 07    >        call SENDHEX8
+ 769  0487 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 769  048A CD F1 06    >        call SENDSTR
+ 769  048D DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 769  048F CD 00 07    >        call SENDHEX8
+ 769  0492             >    ENDIF
+ 769  0492 21 00 40    >        ld   hl,HIGH_START          ; fill 4000-FFFF vzorem (vcetne FFC0-FFFF)
+ 769  0495 0E FF       >        ld   c,0FFH
+ 769  0497 71          >.f:     ld   (hl),c
+ 769  0498 23          >        inc  hl
+ 769  0499 7C          >        ld   a,h
+ 769  049A B5          >        or   l
+ 769  049B 20 FA       >        jr   nz,.f                  ; az HL pretece 0000 (za FFFF)
+ 769  049D 0E 40       >        ld   c,P6_SV1                   ; --- starve (nested: HL=2^k vnejsi, DE=103 vnitrni) ---
+ 769  049F DD 7C       >        ld   a,ixh                  ; A = k
+ 769  04A1 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 769  04A4 B7          >        or   a
+ 769  04A5 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 769  04A7 29          >.sh:    add  hl,hl
+ 769  04A8 3D          >        dec  a
+ 769  04A9 20 FC       >        jr   nz,.sh
+ 769  04AB 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 769  04AE 79          >.s:     ld   a,c
+ 769  04AF ED 4F       >        ld   r,a
+ 769  04B1 1B          >        dec  de
+ 769  04B2 7A          >        ld   a,d
+ 769  04B3 B3          >        or   e
+ 769  04B4 20 F8       >        jr   nz,.s
+ 769  04B6 2B          >        dec  hl                     ; vnejsi--
+ 769  04B7 7C          >        ld   a,h
+ 769  04B8 B5          >        or   l
+ 769  04B9 20 F0       >        jr   nz,.o
+ 769  04BB 21 00 40    >        ld   hl,HIGH_START          ; compare 4000-FFFF
+ 769  04BE 0E FF       >        ld   c,0FFH
+ 769  04C0 06 00       >        ld   b,0                    ; B = chybne bity tohoto cyklu
+ 769  04C2 7E          >.c:     ld   a,(hl)
+ 769  04C3 A9          >        xor  c                      ; chybne bity bajtu (0 = OK)
+ 769  04C4 B0          >        or   b
+ 769  04C5 47          >        ld   b,a                    ; B |= chybne bity
+ 769  04C6 23          >        inc  hl
+ 769  04C7 7C          >        ld   a,h
+ 769  04C8 B5          >        or   l
+ 769  04C9 20 F7       >        jr   nz,.c
+ 769  04CB DD 7D       >        ld   a,ixl                  ; akumuluj cyklus do IXL
+ 769  04CD B0          >        or   b
+ 769  04CE DD 6F       >        ld   ixl,a
+ 769  04D0             >    IFDEF SERIAL
+ 769  04D0 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku (FFC0-FFFF prepsano fillem)
+ 769  04D3 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 769  04D6 CD F1 06    >        call SENDSTR
+ 769  04D9 78          >        ld   a,b
+ 769  04DA CD 00 07    >        call SENDHEX8
+ 769  04DD CD 50 07    >        call SENDCRLF
+ 769  04E0             >    ENDIF
+ 770  04E0                      P6_LOW  0FFH, P6_SV0
+ 770  04E0             >    IFDEF SERIAL
+ 770  04E0 11 4B 10    >        ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
+ 770  04E3 CD F1 06    >        call SENDSTR
+ 770  04E6 3E FF       >        ld   a,0FFH
+ 770  04E8 CD 00 07    >        call SENDHEX8
+ 770  04EB 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 770  04EE CD F1 06    >        call SENDSTR
+ 770  04F1 3E 00       >        ld   a,P6_SV0
+ 770  04F3 CD 00 07    >        call SENDHEX8
+ 770  04F6 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 770  04F9 CD F1 06    >        call SENDSTR
+ 770  04FC DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 770  04FE CD 00 07    >        call SENDHEX8
+ 770  0501             >    ENDIF
+ 770  0501 21 F1 05    >        ld   hl,p6_fillstub         ; fill-stub -> 8000H
+ 770  0504 11 00 80    >        ld   de,P6_STUB
+ 770  0507 01 14 00    >        ld   bc,p6_fillstub_end-p6_fillstub
+ 770  050A ED B0       >        ldir
+ 770  050C 0E FF       >        ld   c,0FFH                 ; C=vzor, DE=navrat do ROM
+ 770  050E 11 14 05    >        ld   de,.r1
+ 770  0511 C3 00 80    >        jp   P6_STUB
+ 770  0514 0E 00       >.r1:    ld   c,P6_SV0                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
+ 770  0516 DD 7C       >        ld   a,ixh                  ; A = k
+ 770  0518 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 770  051B B7          >        or   a
+ 770  051C 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 770  051E 29          >.sh:    add  hl,hl
+ 770  051F 3D          >        dec  a
+ 770  0520 20 FC       >        jr   nz,.sh
+ 770  0522 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 770  0525 79          >.s:     ld   a,c
+ 770  0526 ED 4F       >        ld   r,a
+ 770  0528 1B          >        dec  de
+ 770  0529 7A          >        ld   a,d
+ 770  052A B3          >        or   e
+ 770  052B 20 F8       >        jr   nz,.s
+ 770  052D 2B          >        dec  hl                     ; vnejsi--
+ 770  052E 7C          >        ld   a,h
+ 770  052F B5          >        or   l
+ 770  0530 20 F0       >        jr   nz,.o
+ 770  0532 21 05 06    >        ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
+ 770  0535 11 00 80    >        ld   de,P6_STUB
+ 770  0538 01 19 00    >        ld   bc,p6_cmpstub_end-p6_cmpstub
+ 770  053B ED B0       >        ldir
+ 770  053D 0E FF       >        ld   c,0FFH
+ 770  053F 11 45 05    >        ld   de,.r2
+ 770  0542 C3 00 80    >        jp   P6_STUB
+ 770  0545 DD 7D       >.r2:    ld   a,ixl                  ; cmpstub vratil chybne bity cyklu v B -> IXL
+ 770  0547 B0          >        or   b
+ 770  0548 DD 6F       >        ld   ixl,a
+ 770  054A             >    IFDEF SERIAL
+ 770  054A 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku
+ 770  054D 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 770  0550 CD F1 06    >        call SENDSTR
+ 770  0553 78          >        ld   a,b
+ 770  0554 CD 00 07    >        call SENDHEX8
+ 770  0557 CD 50 07    >        call SENDCRLF
+ 770  055A             >    ENDIF
+ 771  055A                      P6_LOW  0FFH, P6_SV1
+ 771  055A             >    IFDEF SERIAL
+ 771  055A 11 4B 10    >        ld   de,MSG_P6R_LO          ; "P6 0000-3FFF p"
+ 771  055D CD F1 06    >        call SENDSTR
+ 771  0560 3E FF       >        ld   a,0FFH
+ 771  0562 CD 00 07    >        call SENDHEX8
+ 771  0565 11 5A 10    >        ld   de,MSG_P6_SV           ; " SV"
+ 771  0568 CD F1 06    >        call SENDSTR
+ 771  056B 3E 40       >        ld   a,P6_SV1
+ 771  056D CD 00 07    >        call SENDHEX8
+ 771  0570 11 5E 10    >        ld   de,MSG_P6_K            ; " k="
+ 771  0573 CD F1 06    >        call SENDSTR
+ 771  0576 DD 7C       >        ld   a,ixh                  ; krok sweepu (perioda = 2 ms << k)
+ 771  0578 CD 00 07    >        call SENDHEX8
+ 771  057B             >    ENDIF
+ 771  057B 21 F1 05    >        ld   hl,p6_fillstub         ; fill-stub -> 8000H
+ 771  057E 11 00 80    >        ld   de,P6_STUB
+ 771  0581 01 14 00    >        ld   bc,p6_fillstub_end-p6_fillstub
+ 771  0584 ED B0       >        ldir
+ 771  0586 0E FF       >        ld   c,0FFH                 ; C=vzor, DE=navrat do ROM
+ 771  0588 11 8E 05    >        ld   de,.r1
+ 771  058B C3 00 80    >        jp   P6_STUB
+ 771  058E 0E 40       >.r1:    ld   c,P6_SV1                   ; --- starve z ROM, MP1=0 (nested: HL=2^k, DE=103) ---
+ 771  0590 DD 7C       >        ld   a,ixh                  ; A = k
+ 771  0592 21 01 00    >        ld   hl,1                   ; HL = 2^k (vnejsi citac)
+ 771  0595 B7          >        or   a
+ 771  0596 28 04       >        jr   z,.o                   ; k=0 -> HL=1
+ 771  0598 29          >.sh:    add  hl,hl
+ 771  0599 3D          >        dec  a
+ 771  059A 20 FC       >        jr   nz,.sh
+ 771  059C 11 67 00    >.o:     ld   de,P6_INNER            ; vnitrni = 103 (~2 ms)
+ 771  059F 79          >.s:     ld   a,c
+ 771  05A0 ED 4F       >        ld   r,a
+ 771  05A2 1B          >        dec  de
+ 771  05A3 7A          >        ld   a,d
+ 771  05A4 B3          >        or   e
+ 771  05A5 20 F8       >        jr   nz,.s
+ 771  05A7 2B          >        dec  hl                     ; vnejsi--
+ 771  05A8 7C          >        ld   a,h
+ 771  05A9 B5          >        or   l
+ 771  05AA 20 F0       >        jr   nz,.o
+ 771  05AC 21 05 06    >        ld   hl,p6_cmpstub          ; compare-stub -> 8000H (cerstve, stary vyhladovel)
+ 771  05AF 11 00 80    >        ld   de,P6_STUB
+ 771  05B2 01 19 00    >        ld   bc,p6_cmpstub_end-p6_cmpstub
+ 771  05B5 ED B0       >        ldir
+ 771  05B7 0E FF       >        ld   c,0FFH
+ 771  05B9 11 BF 05    >        ld   de,.r2
+ 771  05BC C3 00 80    >        jp   P6_STUB
+ 771  05BF DD 7D       >.r2:    ld   a,ixl                  ; cmpstub vratil chybne bity cyklu v B -> IXL
+ 771  05C1 B0          >        or   b
+ 771  05C2 DD 6F       >        ld   ixl,a
+ 771  05C4             >    IFDEF SERIAL
+ 771  05C4 31 00 00    >        ld   sp,0000H               ; re-arm zasobniku
+ 771  05C7 11 62 10    >        ld   de,MSG_P6_BITS         ; " bits="
+ 771  05CA CD F1 06    >        call SENDSTR
+ 771  05CD 78          >        ld   a,b
+ 771  05CE CD 00 07    >        call SENDHEX8
+ 771  05D1 CD 50 07    >        call SENDCRLF
+ 771  05D4             >    ENDIF
+ 772  05D4
+ 773  05D4                      ; --- vysledek + priprava dalsiho kroku sweepu ---
+ 774  05D4                  IFDEF SERIAL
+ 775  05D4 31 00 00             ld   sp,0000H               ; re-arm zasobniku pred tiskem
+ 776  05D7 11 80 0F             ld   de,MSG_HALT            ; "Waiting for NMI." — tisknout DRIV, nez se chyby
+ 777  05DA CD F1 06             call SENDSTR                ; presunou do D (ld de,... by bad_bits v D prepsalo!)
+ 778  05DD                  ENDIF
+ 779  05DD DD 7D                ld   a,ixl                  ; A = nasbirane chyby (bitmapa slabych cipu)
+ 780  05DF 57                   ld   d,a                    ; D = bad_bits pro blink_diag
+ 781  05E0 DD 7C                ld   a,ixh                  ; A = krok k
+ 782  05E2 3C                   inc  a                      ; A = k+1 = pocet hlavickovych bliknuti
+ 783  05E3 DD 6F                ld   ixl,a                  ; IXL = header count pro blink_diag
+ 784  05E5 DD 7C                ld   a,ixh                  ; posun kroku pro dalsi NMI (clamp na KMAX)
+ 785  05E7 FE 0E                cp   P6_KMAX
+ 786  05E9 30 03                jr   nc,.pclamp             ; k >= KMAX -> nezvysovat (drz na maximu)
+ 787  05EB 3C                   inc  a
+ 788  05EC DD 67                ld   ixh,a
+ 789  05EE              .pclamp:
+ 790  05EE C3 B6 01             jp   blink_diag_outer       ; ROM rutina; D=bad_bits, IXL=k+1; nikdy nevrati
+ 791  05F1
+ 792  05F1              ; --- Stuby pro region 0000-3FFF (kopiruji se do 8000H) ---
+ 793  05F1              ; Position-independent (jen jr / registrove skoky). Vstup: C=vzor, DE=navrat v ROM.
+ 794  05F1              ; fillstub nici A,HL; cmpstub nici A,HL a vraci chybne bity cyklu v B (IXL nechava).
+ 795  05F1              ; Oba zachovavaji C,DE,IXH,IY.
+ 796  05F1
+ 797  05F1              p6_fillstub:
+ 798  05F1 3E 02                ld   a,CTRL_RAM             ; MP1=1: cele 0000-FFFF = RAM
+ 799  05F3 D3 03                out  (PORT3),a
+ 800  05F5 21 00 00             ld   hl,00000H
+ 801  05F8 71           .fs:    ld   (hl),c                 ; fill 0000-3FFF vzorem
+ 802  05F9 23                   inc  hl
+ 803  05FA 7C                   ld   a,h
+ 804  05FB FE 40                cp   040H
+ 805  05FD 38 F9                jr   c,.fs
+ 806  05FF 3E 00                ld   a,CTRL_ROM             ; MP1=0: ROM zpet na 0000-3FFF
+ 807  0601 D3 03                out  (PORT3),a
+ 808  0603 EB                   ex   de,hl
+ 809  0604 E9                   jp   (hl)                   ; navrat do ROM
+ 810  0605              p6_fillstub_end:
+ 811  0605
+ 812  0605              p6_cmpstub:
+ 813  0605 3E 02                ld   a,CTRL_RAM
+ 814  0607 D3 03                out  (PORT3),a
+ 815  0609 06 00                ld   b,0                    ; B = chybne bity tohoto cyklu (LDIR ho prepsal)
+ 816  060B 21 00 00             ld   hl,00000H
+ 817  060E 7E           .cs:    ld   a,(hl)                 ; compare 0000-3FFF
+ 818  060F A9                   xor  c                      ; chybne bity bajtu
+ 819  0610 B0                   or   b
+ 820  0611 47                   ld   b,a                    ; B |= chybne bity
+ 821  0612 23                   inc  hl
+ 822  0613 7C                   ld   a,h
+ 823  0614 FE 40                cp   040H
+ 824  0616 38 F6                jr   c,.cs
+ 825  0618 3E 00                ld   a,CTRL_ROM
+ 826  061A D3 03                out  (PORT3),a
+ 827  061C EB                   ex   de,hl
+ 828  061D E9                   jp   (hl)
+ 829  061E              p6_cmpstub_end:
+ 830  061E
+ 831  061E                  ENDIF   ; RETENTION
+ 832  061E
+ 833  061E              ; ============================================================
+ 834  061E              ; Seriove rutiny — BEZZASOBNIKOVE (faze 0)
+ 835  061E              ;
+ 836  061E              ; Pouzivaji "continuation-passing" styl: volajici ulozi adresu
+ 837  061E              ; pokracovani do IX/IY a skoci (JP), rutina po dokonceni skoci
+ 838  061E              ; zpet (JP(IX) nebo JP(IY)). Zadny PUSH/POP/RET.
+ 839  061E              ; ============================================================
+ 840  061E
+ 841  061E                  IFDEF SERIAL
+ 842  061E
+ 843  061E              ; SENDBYTE_SF: posle bajt v A. Navrat pres IY (JP (IY)).
+ 844  061E              SENDBYTE_SF:
+ 845  061E                      TX_BYTE
+ 845  061E 6F          >        ld   l,a
+ 845  061F 0E 08       >        ld   c,08H                  ; pocitadlo 8 datovych bitu
+ 845  0621 3E 0B       >        ld   a,PORT10_IDLE & ~04H   ; start bit: bit2=0 (space)
+ 845  0623 D3 0A       >        out  (PORT10),a
+ 845  0625 CB 05       >        rlc  l
+ 845  0627 CB 05       >        rlc  l                      ; bit0 (LSB) → bit2 (TX pin)
+ 845  0629 00          >        nop
+ 845  062A 00          >        nop
+ 845  062B             >.txb:
+ 845  062B             >        DELAYA Nb
+ 845  062B 3E 09       >        ld   a,Nb
+ 845  062D 3D          >.dla:   dec  a
+ 845  062E 20 FD       >        jr   nz,.dla
+ 845  0630 7D          >        ld   a,l
+ 845  0631 E6 04       >        and  04H
+ 845  0633 00          >        nop                         ; +12 T kalibrace: TX_BYTE_BLINK ma tady
+ 845  0634 00          >        nop                         ; ld b,a/rrca/or b (12 T) navic. Bez toho
+ 845  0635 00          >        nop                         ; bezi TX_BYTE ~200 T/bit (-3,9%) misto ~211
+ 845  0636 F6 0B       >        or   PORT10_IDLE & ~04H     ; a realny UART (vlastni +-2-3%) se rozsype.
+ 845  0638 D3 0A       >        out  (PORT10),a
+ 845  063A CB 0D       >        rrc  l
+ 845  063C 0D          >        dec  c
+ 845  063D 20 EC       >        jr   nz,.txb
+ 845  063F             >        DELAYA Nb
+ 845  063F 3E 09       >        ld   a,Nb
+ 845  0641 3D          >.dla:   dec  a
+ 845  0642 20 FD       >        jr   nz,.dla
+ 845  0644 CB 0D       >        rrc  l
+ 845  0646 CB 0D       >        rrc  l
+ 845  0648 3E 0F       >        ld   a,PORT10_IDLE
+ 845  064A D3 0A       >        out  (PORT10),a
+ 845  064C             >        DELAYA Nstop
+ 845  064C 3E 1A       >        ld   a,Nstop
+ 845  064E 3D          >.dla:   dec  a
+ 845  064F 20 FD       >        jr   nz,.dla
+ 846  0651 FD E9                jp   (iy)
+ 847  0653
+ 848  0653              ; SENDSTR_SF: posle retezec ukonceny 00H na adrese v DE. Navrat pres IX.
+ 849  0653              SENDSTR_SF:
+ 850  0653 FD 21 5F 06          ld   iy,.back
+ 851  0657 1A           .next:  ld   a,(de)
+ 852  0658 B7                   or   a
+ 853  0659 28 06                jr   z,.done
+ 854  065B 13                   inc  de
+ 855  065C C3 1E 06             jp   SENDBYTE_SF
+ 856  065F 18 F6        .back:  jr   .next
+ 857  0661 DD E9        .done:  jp   (ix)
+ 858  0663
+ 859  0663              ; SENDHEX8_SF: posle bajt v A jako 2 ASCII hex znaky. Navrat pres IX.
+ 860  0663              SENDHEX8_SF:
+ 861  0663 47                   ld   b,a            ; uloz bajt; TX zachovava B
+ 862  0664 0F                   rrca
+ 863  0665 0F                   rrca
+ 864  0666 0F                   rrca
+ 865  0667 0F                   rrca
+ 866  0668 E6 0F                and  0FH
+ 867  066A C6 30                add  a,'0'
+ 868  066C FE 3A                cp   '9'+1
+ 869  066E 38 02                jr   c,.h1
+ 870  0670 C6 07                add  a,7
+ 871  0672 FD 21 79 06  .h1:    ld   iy,.lo
+ 872  0676 C3 1E 06             jp   SENDBYTE_SF
+ 873  0679 78           .lo:    ld   a,b
+ 874  067A E6 0F                and  0FH
+ 875  067C C6 30                add  a,'0'
+ 876  067E FE 3A                cp   '9'+1
+ 877  0680 38 02                jr   c,.l1
+ 878  0682 C6 07                add  a,7
+ 879  0684              .l1:    TX_BYTE             ; posledni znak: inline TX, pak navrat pres IX
+ 879  0684 6F          >        ld   l,a
+ 879  0685 0E 08       >        ld   c,08H                  ; pocitadlo 8 datovych bitu
+ 879  0687 3E 0B       >        ld   a,PORT10_IDLE & ~04H   ; start bit: bit2=0 (space)
+ 879  0689 D3 0A       >        out  (PORT10),a
+ 879  068B CB 05       >        rlc  l
+ 879  068D CB 05       >        rlc  l                      ; bit0 (LSB) → bit2 (TX pin)
+ 879  068F 00          >        nop
+ 879  0690 00          >        nop
+ 879  0691             >.txb:
+ 879  0691             >        DELAYA Nb
+ 879  0691 3E 09       >        ld   a,Nb
+ 879  0693 3D          >.dla:   dec  a
+ 879  0694 20 FD       >        jr   nz,.dla
+ 879  0696 7D          >        ld   a,l
+ 879  0697 E6 04       >        and  04H
+ 879  0699 00          >        nop                         ; +12 T kalibrace: TX_BYTE_BLINK ma tady
+ 879  069A 00          >        nop                         ; ld b,a/rrca/or b (12 T) navic. Bez toho
+ 879  069B 00          >        nop                         ; bezi TX_BYTE ~200 T/bit (-3,9%) misto ~211
+ 879  069C F6 0B       >        or   PORT10_IDLE & ~04H     ; a realny UART (vlastni +-2-3%) se rozsype.
+ 879  069E D3 0A       >        out  (PORT10),a
+ 879  06A0 CB 0D       >        rrc  l
+ 879  06A2 0D          >        dec  c
+ 879  06A3 20 EC       >        jr   nz,.txb
+ 879  06A5             >        DELAYA Nb
+ 879  06A5 3E 09       >        ld   a,Nb
+ 879  06A7 3D          >.dla:   dec  a
+ 879  06A8 20 FD       >        jr   nz,.dla
+ 879  06AA CB 0D       >        rrc  l
+ 879  06AC CB 0D       >        rrc  l
+ 879  06AE 3E 0F       >        ld   a,PORT10_IDLE
+ 879  06B0 D3 0A       >        out  (PORT10),a
+ 879  06B2             >        DELAYA Nstop
+ 879  06B2 3E 1A       >        ld   a,Nstop
+ 879  06B4 3D          >.dla:   dec  a
+ 879  06B5 20 FD       >        jr   nz,.dla
+ 880  06B7 DD E9                jp   (ix)
+ 881  06B9
+ 882  06B9              ; ============================================================
+ 883  06B9              ; Seriove rutiny — ZASOBNIKOVE (faze 1+)
+ 884  06B9              ; Standardni CALL/RET konvence. SP uz je nastaven a blok overen.
+ 885  06B9              ; ============================================================
+ 886  06B9
+ 887  06B9              SENDBYTE:
+ 888  06B9 E5                   push hl
+ 889  06BA C5                   push bc
+ 890  06BB                      TX_BYTE_BLINK
+ 890  06BB 6F          >        ld   l,a
+ 890  06BC 0E 08       >        ld   c,08H
+ 890  06BE 3E 09       >        ld   a,PORT10_IDLE & ~06H   ; start bit: TX=space(bit2=0), yellow=on(bit1=0)
+ 890  06C0 D3 0A       >        out  (PORT10),a
+ 890  06C2 CB 05       >        rlc  l
+ 890  06C4 CB 05       >        rlc  l
+ 890  06C6 00          >        nop
+ 890  06C7 00          >        nop
+ 890  06C8             >.txb:
+ 890  06C8             >        DELAYA Nb
+ 890  06C8 3E 09       >        ld   a,Nb
+ 890  06CA 3D          >.dla:   dec  a
+ 890  06CB 20 FD       >        jr   nz,.dla
+ 890  06CD 7D          >        ld   a,l
+ 890  06CE E6 04       >        and  04H                    ; izoluj TX bit (bit2)
+ 890  06D0 47          >        ld   b,a
+ 890  06D1 0F          >        rrca                        ; TX bit na bit1
+ 890  06D2 B0          >        or   b                      ; bit1 a bit2 oba = TX bit
+ 890  06D3 F6 09       >        or   PORT10_IDLE & ~06H
+ 890  06D5 D3 0A       >        out  (PORT10),a
+ 890  06D7 CB 0D       >        rrc  l
+ 890  06D9 0D          >        dec  c
+ 890  06DA 20 EC       >        jr   nz,.txb
+ 890  06DC             >        DELAYA Nb
+ 890  06DC 3E 09       >        ld   a,Nb
+ 890  06DE 3D          >.dla:   dec  a
+ 890  06DF 20 FD       >        jr   nz,.dla
+ 890  06E1 CB 0D       >        rrc  l
+ 890  06E3 CB 0D       >        rrc  l
+ 890  06E5 3E 0F       >        ld   a,PORT10_IDLE
+ 890  06E7 D3 0A       >        out  (PORT10),a
+ 890  06E9             >        DELAYA Nstop
+ 890  06E9 3E 1A       >        ld   a,Nstop
+ 890  06EB 3D          >.dla:   dec  a
+ 890  06EC 20 FD       >        jr   nz,.dla
+ 891  06EE C1                   pop  bc
+ 892  06EF E1                   pop  hl
+ 893  06F0 C9                   ret
+ 894  06F1
+ 895  06F1              SENDSTR:
+ 896  06F1 D5                   push de
+ 897  06F2 F5                   push af
+ 898  06F3 1A           .next:  ld   a,(de)
+ 899  06F4 B7                   or   a
+ 900  06F5 28 06                jr   z,.done
+ 901  06F7 13                   inc  de
+ 902  06F8 CD B9 06             call SENDBYTE
+ 903  06FB 18 F6                jr   .next
+ 904  06FD F1           .done:  pop  af
+ 905  06FE D1                   pop  de
+ 906  06FF C9                   ret
+ 907  0700
+ 908  0700              SENDHEX8:
+ 909  0700 C5                   push bc
+ 910  0701 F5                   push af
+ 911  0702 47                   ld   b,a
+ 912  0703 0F                   rrca
+ 913  0704 0F                   rrca
+ 914  0705 0F                   rrca
+ 915  0706 0F                   rrca
+ 916  0707 E6 0F                and  0FH
+ 917  0709 C6 30                add  a,'0'
+ 918  070B FE 3A                cp   '9'+1
+ 919  070D 38 02                jr   c,.h1
+ 920  070F C6 07                add  a,7
+ 921  0711 CD B9 06     .h1:    call SENDBYTE
+ 922  0714 78                   ld   a,b
+ 923  0715 E6 0F                and  0FH
+ 924  0717 C6 30                add  a,'0'
+ 925  0719 FE 3A                cp   '9'+1
+ 926  071B 38 02                jr   c,.l1
+ 927  071D C6 07                add  a,7
+ 928  071F CD B9 06     .l1:    call SENDBYTE
+ 929  0722 F1                   pop  af
+ 930  0723 C1                   pop  bc
+ 931  0724 C9                   ret
+ 932  0725
+ 933  0725              SENDHEX16:
+ 934  0725 F5                   push af
+ 935  0726 7C                   ld   a,h
+ 936  0727 CD 00 07             call SENDHEX8
+ 937  072A 7D                   ld   a,l
+ 938  072B CD 00 07             call SENDHEX8
+ 939  072E F1                   pop  af
+ 940  072F C9                   ret
+ 941  0730
+ 942  0730              ; SENDDEC: posle cislo v A (0-99) desitkove, bez vedouci nuly. Zachovava A.
+ 943  0730              SENDDEC:
+ 944  0730 C5                   push bc
+ 945  0731 F5                   push af
+ 946  0732 06 00                ld   b,0            ; B = desitky
+ 947  0734 FE 0A        .tens:  cp   10
+ 948  0736 38 05                jr   c,.print
+ 949  0738 D6 0A                sub  10
+ 950  073A 04                   inc  b
+ 951  073B 18 F7                jr   .tens
+ 952  073D 4F           .print: ld   c,a             ; C = jednotky
+ 953  073E 78                   ld   a,b
+ 954  073F B7                   or   a
+ 955  0740 28 05                jr   z,.units        ; desitky=0 -> preskoc vedouci nulu
+ 956  0742 C6 30                add  a,'0'
+ 957  0744 CD B9 06             call SENDBYTE
+ 958  0747 79           .units: ld   a,c
+ 959  0748 C6 30                add  a,'0'
+ 960  074A CD B9 06             call SENDBYTE
+ 961  074D F1                   pop  af
+ 962  074E C1                   pop  bc
+ 963  074F C9                   ret
+ 964  0750
+ 965  0750              SENDCRLF:
+ 966  0750 D5                   push de
+ 967  0751 11 93 0F             ld   de,MSG_CRLF
+ 968  0754 CD F1 06             call SENDSTR
+ 969  0757 D1                   pop  de
+ 970  0758 C9                   ret
+ 971  0759
+ 972  0759                  ENDIF   ; SERIAL
+ 973  0759
+ 974  0759              ; ============================================================
+ 975  0759              ; Faze 1 — test 4000H-FFBFH (HIGH_START..HIGH_END), se zasobnikem
+ 976  0759              ;
+ 977  0759              ; Promenne na dne zasobnikoveho bloku (FFC0H+, mimo testovany rozsah):
+ 978  0759              ;   ERR_BITS  FFC0H  1 B: bitmapa chybnych bitu (OR vsech D XOR E pri chybe)
+ 979  0759              ; IFDEF SERIAL:
+ 980  0759              ;   ERR_TOTAL FFC1H  2 B: celkovy pocet chyb vsech pruchodu (faze 1+2)
+ 981  0759              ;   ERR_PASS  FFC3H  2 B: chyby aktualniho pruchodu
+ 982  0759              ;   ERR_SHOWN FFC5H  1 B: pocet vypsanych chybovych radku (max 16/pruchod)
+ 983  0759              ;
+ 984  0759              ; Zasobnik roste od FFFFH dolu; max hloubka ~26 B → nejnizsi SP cca FFE5H,
+ 985  0759              ; coz je stale nad FFC6H (zasobnik nikdy neprepise ERR promenne).
+ 986  0759              ; ============================================================
+ 987  0759
+ 988  0759              ERR_BITS  EQU STACK_BLOCK_START       ; FFC0H — 1 B, bitmapa chybnych bitu
+ 989  0759
+ 990  0759                  IFDEF SERIAL
+ 991  0759              ERR_TOTAL EQU STACK_BLOCK_START + 1   ; FFC1H — 2 B, celkovy pocet chyb
+ 992  0759              ERR_PASS  EQU STACK_BLOCK_START + 3   ; FFC3H — 2 B, chyby aktualniho pruchodu
+ 993  0759              ERR_SHOWN EQU STACK_BLOCK_START + 5   ; FFC5H — 1 B, pocet vypsanych radku (max 16)
+ 994  0759                  ENDIF
+ 995  0759
+ 996  0759              phase1:
+ 997  0759                  IFDEF RETENTION
+ 998  0759 FD 21 00 00          ld   iy,0           ; po fazi 0 (kde SERIAL prechodne pouziva IY) zpet na restart
+ 999  075D                  ENDIF
+1000  075D AF                   xor  a
+1001  075E 32 C0 FF             ld   (ERR_BITS),a
+1002  0761                  IFDEF SERIAL
+1003  0761 32 C1 FF             ld   (ERR_TOTAL),a
+1004  0764 32 C2 FF             ld   (ERR_TOTAL+1),a
+1005  0767 11 A1 0F             ld   de,MSG_P1
+1006  076A CD F1 06             call SENDSTR
+1007  076D                  ENDIF
+1008  076D CD 06 08             call P1_TEST
+1009  0770
+1010  0770                  IFDEF SERIAL
+1011  0770 11 BD 0F             ld   de,MSG_P2
+1012  0773 CD F1 06             call SENDSTR
+1013  0776                  ENDIF
+1014  0776 CD 85 08             call P2_TEST
+1015  0779
+1016  0779                  IFDEF SERIAL
+1017  0779 11 D3 0F             ld   de,MSG_P3
+1018  077C CD F1 06             call SENDSTR
+1019  077F                  ENDIF
+1020  077F CD B6 08             call P3_TEST
+1021  0782
+1022  0782                  IFDEF SERIAL
+1023  0782 11 EA 0F             ld   de,MSG_P4
+1024  0785 CD F1 06             call SENDSTR
+1025  0788                  ENDIF
+1026  0788 CD 45 09             call P4_TEST
+1027  078B
+1028  078B                  IFDEF SERIAL
+1029  078B 11 01 10             ld   de,MSG_P5
+1030  078E CD F1 06             call SENDSTR
+1031  0791                  ENDIF
+1032  0791 CD DD 09             call P5_TEST
+1033  0794
+1034  0794 C3 A3 0A             jp   phase2
+1035  0797
+1036  0797              ; ============================================================
+1037  0797              ; Pomocne rutiny pruchodu
+1038  0797              ; ============================================================
+1039  0797
+1040  0797                  IFDEF SERIAL
+1041  0797
+1042  0797              PASS_INIT:
+1043  0797 AF                   xor  a
+1044  0798 32 C3 FF             ld   (ERR_PASS),a
+1045  079B 32 C4 FF             ld   (ERR_PASS+1),a
+1046  079E 32 C5 FF             ld   (ERR_SHOWN),a
+1047  07A1 C9                   ret
+1048  07A2
+1049  07A2              PASS_DONE:
+1050  07A2 D5                   push de
+1051  07A3 E5                   push hl
+1052  07A4 11 99 0F             ld   de,MSG_ERRORS
+1053  07A7 CD F1 06             call SENDSTR
+1054  07AA 2A C3 FF             ld   hl,(ERR_PASS)
+1055  07AD CD 25 07             call SENDHEX16
+1056  07B0 CD 50 07             call SENDCRLF
+1057  07B3 E1                   pop  hl
+1058  07B4 D1                   pop  de
+1059  07B5 C9                   ret
+1060  07B6
+1061  07B6                  ELSE
+1062  07B6 ~
+1063  07B6 ~            PASS_INIT:
+1064  07B6 ~                    ret
+1065  07B6 ~
+1066  07B6 ~            PASS_DONE:
+1067  07B6 ~                    ret
+1068  07B6 ~
+1069  07B6                  ENDIF   ; SERIAL
+1070  07B6
+1071  07B6              ; SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
+1072  07B6              ; Vzdy akumuluje D XOR E do ERR_BITS.
+1073  07B6              ; Se SERIAL: take inkrementuje ERR_TOTAL/ERR_PASS a tiskne radek (max 16/pruchod).
+1074  07B6              ; Po navratu: HL, DE i BC zachovany (BC nutne: P5 drzi v C vzor pozadi).
+1075  07B6              SEND_ERR_LINE:
+1076  07B6                  IFDEF SERIAL
+1077  07B6 C5                   push bc                     ; C se nici pres ld c,a nize — volajici na nem stavi
+1078  07B7 E5                   push hl
+1079  07B8 D5                   push de
+1080  07B9 7A                   ld   a,d
+1081  07BA AB                   xor  e
+1082  07BB 4F                   ld   c,a
+1083  07BC 3A C0 FF             ld   a,(ERR_BITS)
+1084  07BF B1                   or   c
+1085  07C0 32 C0 FF             ld   (ERR_BITS),a
+1086  07C3
+1087  07C3 2A C1 FF             ld   hl,(ERR_TOTAL)
+1088  07C6 23                   inc  hl
+1089  07C7 22 C1 FF             ld   (ERR_TOTAL),hl
+1090  07CA
+1091  07CA 2A C3 FF             ld   hl,(ERR_PASS)
+1092  07CD 23                   inc  hl
+1093  07CE 22 C3 FF             ld   (ERR_PASS),hl
+1094  07D1
+1095  07D1 3A C5 FF             ld   a,(ERR_SHOWN)
+1096  07D4 FE 10                cp   16
+1097  07D6 30 2A                jr   nc,.skip
+1098  07D8
+1099  07D8 3C                   inc  a
+1100  07D9 32 C5 FF             ld   (ERR_SHOWN),a
+1101  07DC
+1102  07DC D1                   pop  de
+1103  07DD E1                   pop  hl
+1104  07DE D5                   push de
+1105  07DF E5                   push hl
+1106  07E0 11 96 0F             ld   de,MSG_ERR
+1107  07E3 CD F1 06             call SENDSTR
+1108  07E6 E1                   pop  hl
+1109  07E7 CD 25 07             call SENDHEX16
+1110  07EA 3E 20                ld   a,' '
+1111  07EC CD B9 06             call SENDBYTE
+1112  07EF D1                   pop  de
+1113  07F0 7A                   ld   a,d
+1114  07F1 CD 00 07             call SENDHEX8
+1115  07F4 3E 20                ld   a,' '
+1116  07F6 CD B9 06             call SENDBYTE
+1117  07F9 7B                   ld   a,e
+1118  07FA CD 00 07             call SENDHEX8
+1119  07FD CD 50 07             call SENDCRLF
+1120  0800 C1                   pop  bc
+1121  0801 C9                   ret
+1122  0802
+1123  0802 D1           .skip:  pop  de
+1124  0803 E1                   pop  hl
+1125  0804 C1                   pop  bc
+1126  0805 C9                   ret
+1127  0806                  ELSE
+1128  0806 ~                    push bc
+1129  0806 ~                    ld   a,d
+1130  0806 ~                    xor  e
+1131  0806 ~                    ld   c,a
+1132  0806 ~                    ld   a,(ERR_BITS)
+1133  0806 ~                    or   c
+1134  0806 ~                    ld   (ERR_BITS),a
+1135  0806 ~                    pop  bc
+1136  0806 ~                    ret
+1137  0806                  ENDIF
+1138  0806
+1139  0806              ; ============================================================
+1140  0806              ; P1: Fyzicky checkerboard (A5^A10) — 00H/FFH dle fyzicke parity + invers
+1141  0806              ;
+1142  0806              ; Kazda bunka cela 0 nebo cela 1; fyzicky sousedni bunka (DRAM radek/sloupec
+1143  0806              ; +-1) ma vzdy opacnou hodnotu. Kazdy z 8 cipu vidi vlastni sachovnici.
+1144  0806              ; ============================================================
+1145  0806
+1146  0806              P1_TEST:
+1147  0806 CD 97 07             call PASS_INIT
+1148  0809
+1149  0809                      ; --- prubeh 1: zapis vzoru, overeni ---
+1150  0809 21 00 40             ld   hl,HIGH_START
+1151  080C              .w1:    CHECKER_PATTERN
+1151  080C 7C          >        ld   a,h
+1151  080D 87          >        add  a,a
+1151  080E 87          >        add  a,a
+1151  080F 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1151  0810 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1151  0811 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1151  0813 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1151  0815 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1152  0816 77                   ld   (hl),a
+1153  0817 23                   inc  hl
+1154  0818 7C                   ld   a,h
+1155  0819 FE FF                cp   0FFH
+1156  081B 38 EF                jr   c,.w1
+1157  081D 7D                   ld   a,l
+1158  081E FE C0                cp   STACK_BLOCK_START & 0FFH
+1159  0820 38 EA                jr   c,.w1
+1160  0822
+1161  0822 21 00 40             ld   hl,HIGH_START
+1162  0825              .v1:    CHECKER_PATTERN
+1162  0825 7C          >        ld   a,h
+1162  0826 87          >        add  a,a
+1162  0827 87          >        add  a,a
+1162  0828 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1162  0829 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1162  082A E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1162  082C C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1162  082E 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1163  082F 4F                   ld   c,a            ; ocekavana hodnota
+1164  0830 7E                   ld   a,(hl)
+1165  0831 B9                   cp   c
+1166  0832 28 05                jr   z,.ok1
+1167  0834 51                   ld   d,c
+1168  0835 5F                   ld   e,a
+1169  0836 CD B6 07             call SEND_ERR_LINE
+1170  0839 23           .ok1:   inc  hl
+1171  083A 7C                   ld   a,h
+1172  083B FE FF                cp   0FFH
+1173  083D 38 E6                jr   c,.v1
+1174  083F 7D                   ld   a,l
+1175  0840 FE C0                cp   STACK_BLOCK_START & 0FFH
+1176  0842 38 E1                jr   c,.v1
+1177  0844
+1178  0844                      ; --- prubeh 2: invertovany vzor, overeni ---
+1179  0844 21 00 40             ld   hl,HIGH_START
+1180  0847              .w2:    CHECKER_PATTERN
+1180  0847 7C          >        ld   a,h
+1180  0848 87          >        add  a,a
+1180  0849 87          >        add  a,a
+1180  084A 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1180  084B AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1180  084C E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1180  084E C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1180  0850 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1181  0851 2F                   cpl
+1182  0852 77                   ld   (hl),a
+1183  0853 23                   inc  hl
+1184  0854 7C                   ld   a,h
+1185  0855 FE FF                cp   0FFH
+1186  0857 38 EE                jr   c,.w2
+1187  0859 7D                   ld   a,l
+1188  085A FE C0                cp   STACK_BLOCK_START & 0FFH
+1189  085C 38 E9                jr   c,.w2
+1190  085E
+1191  085E 21 00 40             ld   hl,HIGH_START
+1192  0861              .v2:    CHECKER_PATTERN
+1192  0861 7C          >        ld   a,h
+1192  0862 87          >        add  a,a
+1192  0863 87          >        add  a,a
+1192  0864 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1192  0865 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1192  0866 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1192  0868 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1192  086A 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1193  086B 2F                   cpl
+1194  086C 4F                   ld   c,a            ; ocekavana hodnota (invertovana)
+1195  086D 7E                   ld   a,(hl)
+1196  086E B9                   cp   c
+1197  086F 28 05                jr   z,.ok2
+1198  0871 51                   ld   d,c
+1199  0872 5F                   ld   e,a
+1200  0873 CD B6 07             call SEND_ERR_LINE
+1201  0876 23           .ok2:   inc  hl
+1202  0877 7C                   ld   a,h
+1203  0878 FE FF                cp   0FFH
+1204  087A 38 E5                jr   c,.v2
+1205  087C 7D                   ld   a,l
+1206  087D FE C0                cp   STACK_BLOCK_START & 0FFH
+1207  087F 38 E0                jr   c,.v2
+1208  0881
+1209  0881 CD A2 07             call PASS_DONE
+1210  0884 C9                   ret
+1211  0885
+1212  0885              ; ============================================================
+1213  0885              ; P2: Adresova jednoznacnost — val = H XOR L
+1214  0885              ; ============================================================
+1215  0885
+1216  0885              P2_TEST:
+1217  0885 CD 97 07             call PASS_INIT
+1218  0888
+1219  0888 21 00 40             ld   hl,HIGH_START
+1220  088B 7C           .write: ld   a,h
+1221  088C AD                   xor  l
+1222  088D 77                   ld   (hl),a
+1223  088E 23                   inc  hl
+1224  088F 7C                   ld   a,h
+1225  0890 FE FF                cp   0FFH
+1226  0892 38 F7                jr   c,.write
+1227  0894 7D                   ld   a,l
+1228  0895 FE C0                cp   STACK_BLOCK_START & 0FFH
+1229  0897 38 F2                jr   c,.write
+1230  0899
+1231  0899 21 00 40             ld   hl,HIGH_START
+1232  089C              .verify:
+1233  089C 7C                   ld   a,h
+1234  089D AD                   xor  l
+1235  089E 57                   ld   d,a
+1236  089F 7E                   ld   a,(hl)
+1237  08A0 BA                   cp   d
+1238  08A1 28 04                jr   z,.ok
+1239  08A3 5F                   ld   e,a
+1240  08A4 CD B6 07             call SEND_ERR_LINE
+1241  08A7 23           .ok:    inc  hl
+1242  08A8 7C                   ld   a,h
+1243  08A9 FE FF                cp   0FFH
+1244  08AB 38 EF                jr   c,.verify
+1245  08AD 7D                   ld   a,l
+1246  08AE FE C0                cp   STACK_BLOCK_START & 0FFH
+1247  08B0 38 EA                jr   c,.verify
+1248  08B2
+1249  08B2 CD A2 07             call PASS_DONE
+1250  08B5 C9                   ret
+1251  08B6
+1252  08B6              ; ============================================================
+1253  08B6              ; P3: March C- (6 prvku, 0=00H, 1=FFH)
+1254  08B6              ; ============================================================
+1255  08B6
+1256  08B6              P3_TEST:
+1257  08B6 CD 97 07             call PASS_INIT
+1258  08B9
+1259  08B9                      ; E1: asc(w0)
+1260  08B9 21 00 40             ld   hl,HIGH_START
+1261  08BC 36 00        .m1:    ld   (hl),000H
+1262  08BE 23                   inc  hl
+1263  08BF 7C                   ld   a,h
+1264  08C0 FE FF                cp   0FFH
+1265  08C2 38 F8                jr   c,.m1
+1266  08C4 7D                   ld   a,l
+1267  08C5 FE C0                cp   STACK_BLOCK_START & 0FFH
+1268  08C7 38 F3                jr   c,.m1
+1269  08C9
+1270  08C9                      ; E2: asc(r0,w1)
+1271  08C9 21 00 40             ld   hl,HIGH_START
+1272  08CC 7E           .m2:    ld   a,(hl)
+1273  08CD B7                   or   a
+1274  08CE 28 06                jr   z,.m2ok
+1275  08D0 16 00                ld   d,000H
+1276  08D2 5F                   ld   e,a
+1277  08D3 CD B6 07             call SEND_ERR_LINE
+1278  08D6 36 FF        .m2ok:  ld   (hl),0FFH
+1279  08D8 23                   inc  hl
+1280  08D9 7C                   ld   a,h
+1281  08DA FE FF                cp   0FFH
+1282  08DC 38 EE                jr   c,.m2
+1283  08DE 7D                   ld   a,l
+1284  08DF FE C0                cp   STACK_BLOCK_START & 0FFH
+1285  08E1 38 E9                jr   c,.m2
+1286  08E3
+1287  08E3                      ; E3: asc(r1,w0)
+1288  08E3 21 00 40             ld   hl,HIGH_START
+1289  08E6 7E           .m3:    ld   a,(hl)
+1290  08E7 FE FF                cp   0FFH
+1291  08E9 28 06                jr   z,.m3ok
+1292  08EB 16 FF                ld   d,0FFH
+1293  08ED 5F                   ld   e,a
+1294  08EE CD B6 07             call SEND_ERR_LINE
+1295  08F1 36 00        .m3ok:  ld   (hl),000H
+1296  08F3 23                   inc  hl
+1297  08F4 7C                   ld   a,h
+1298  08F5 FE FF                cp   0FFH
+1299  08F7 38 ED                jr   c,.m3
+1300  08F9 7D                   ld   a,l
+1301  08FA FE C0                cp   STACK_BLOCK_START & 0FFH
+1302  08FC 38 E8                jr   c,.m3
+1303  08FE
+1304  08FE                      ; E4: desc(r0,w1)
+1305  08FE 21 BF FF             ld   hl,HIGH_END
+1306  0901 7E           .m4:    ld   a,(hl)
+1307  0902 B7                   or   a
+1308  0903 28 06                jr   z,.m4ok
+1309  0905 16 00                ld   d,000H
+1310  0907 5F                   ld   e,a
+1311  0908 CD B6 07             call SEND_ERR_LINE
+1312  090B 36 FF        .m4ok:  ld   (hl),0FFH
+1313  090D 2B                   dec  hl
+1314  090E 7C                   ld   a,h
+1315  090F FE 40                cp   HIGH_START>>8
+1316  0911 30 EE                jr   nc,.m4
+1317  0913
+1318  0913                      ; E5: desc(r1,w0)
+1319  0913 21 BF FF             ld   hl,HIGH_END
+1320  0916 7E           .m5:    ld   a,(hl)
+1321  0917 FE FF                cp   0FFH
+1322  0919 28 06                jr   z,.m5ok
+1323  091B 16 FF                ld   d,0FFH
+1324  091D 5F                   ld   e,a
+1325  091E CD B6 07             call SEND_ERR_LINE
+1326  0921 36 00        .m5ok:  ld   (hl),000H
+1327  0923 2B                   dec  hl
+1328  0924 7C                   ld   a,h
+1329  0925 FE 40                cp   HIGH_START>>8
+1330  0927 30 ED                jr   nc,.m5
+1331  0929
+1332  0929                      ; E6: asc(r0)
+1333  0929 21 00 40             ld   hl,HIGH_START
+1334  092C 7E           .m6:    ld   a,(hl)
+1335  092D B7                   or   a
+1336  092E 28 06                jr   z,.m6ok
+1337  0930 16 00                ld   d,000H
+1338  0932 5F                   ld   e,a
+1339  0933 CD B6 07             call SEND_ERR_LINE
+1340  0936 23           .m6ok:  inc  hl
+1341  0937 7C                   ld   a,h
+1342  0938 FE FF                cp   0FFH
+1343  093A 38 F0                jr   c,.m6
+1344  093C 7D                   ld   a,l
+1345  093D FE C0                cp   STACK_BLOCK_START & 0FFH
+1346  093F 38 EB                jr   c,.m6
+1347  0941
+1348  0941 CD A2 07             call PASS_DONE
+1349  0944 C9                   ret
+1350  0945
+1351  0945              ; ============================================================
+1352  0945              ; P4: March B
+1353  0945              ; ============================================================
+1354  0945
+1355  0945              P4_TEST:
+1356  0945 CD 97 07             call PASS_INIT
+1357  0948
+1358  0948 21 00 40             ld   hl,HIGH_START          ; E1: asc(w0)
+1359  094B 36 00        .m1:    ld   (hl),000H
+1360  094D 23                   inc  hl
+1361  094E 7C                   ld   a,h
+1362  094F FE FF                cp   0FFH
+1363  0951 38 F8                jr   c,.m1
+1364  0953 7D                   ld   a,l
+1365  0954 FE C0                cp   STACK_BLOCK_START & 0FFH
+1366  0956 38 F3                jr   c,.m1
+1367  0958
+1368  0958 21 00 40             ld   hl,HIGH_START          ; E2: asc(r0,w1,r1,w0,r0,w1)
+1369  095B 7E           .m2:    ld   a,(hl)
+1370  095C B7                   or   a
+1371  095D 28 06                jr   z,.r0a
+1372  095F 16 00                ld   d,000H
+1373  0961 5F                   ld   e,a
+1374  0962 CD B6 07             call SEND_ERR_LINE
+1375  0965 36 FF        .r0a:   ld   (hl),0FFH
+1376  0967 7E                   ld   a,(hl)
+1377  0968 FE FF                cp   0FFH
+1378  096A 28 06                jr   z,.r1a
+1379  096C 16 FF                ld   d,0FFH
+1380  096E 5F                   ld   e,a
+1381  096F CD B6 07             call SEND_ERR_LINE
+1382  0972 36 00        .r1a:   ld   (hl),000H
+1383  0974 7E                   ld   a,(hl)
+1384  0975 B7                   or   a
+1385  0976 28 06                jr   z,.r0b
+1386  0978 16 00                ld   d,000H
+1387  097A 5F                   ld   e,a
+1388  097B CD B6 07             call SEND_ERR_LINE
+1389  097E 36 FF        .r0b:   ld   (hl),0FFH
+1390  0980 23                   inc  hl
+1391  0981 7C                   ld   a,h
+1392  0982 FE FF                cp   0FFH
+1393  0984 38 D5                jr   c,.m2
+1394  0986 7D                   ld   a,l
+1395  0987 FE C0                cp   STACK_BLOCK_START & 0FFH
+1396  0989 38 D0                jr   c,.m2
+1397  098B
+1398  098B 21 00 40             ld   hl,HIGH_START          ; E3: asc(r1,w0,w1)
+1399  098E 7E           .m3:    ld   a,(hl)
+1400  098F FE FF                cp   0FFH
+1401  0991 28 06                jr   z,.r1b
+1402  0993 16 FF                ld   d,0FFH
+1403  0995 5F                   ld   e,a
+1404  0996 CD B6 07             call SEND_ERR_LINE
+1405  0999 36 00        .r1b:   ld   (hl),000H
+1406  099B 36 FF                ld   (hl),0FFH
+1407  099D 23                   inc  hl
+1408  099E 7C                   ld   a,h
+1409  099F FE FF                cp   0FFH
+1410  09A1 38 EB                jr   c,.m3
+1411  09A3 7D                   ld   a,l
+1412  09A4 FE C0                cp   STACK_BLOCK_START & 0FFH
+1413  09A6 38 E6                jr   c,.m3
+1414  09A8
+1415  09A8 21 BF FF             ld   hl,HIGH_END            ; E4: desc(r1,w0,w1,w0)
+1416  09AB 7E           .m4:    ld   a,(hl)
+1417  09AC FE FF                cp   0FFH
+1418  09AE 28 06                jr   z,.r1c
+1419  09B0 16 FF                ld   d,0FFH
+1420  09B2 5F                   ld   e,a
+1421  09B3 CD B6 07             call SEND_ERR_LINE
+1422  09B6 36 00        .r1c:   ld   (hl),000H
+1423  09B8 36 FF                ld   (hl),0FFH
+1424  09BA 36 00                ld   (hl),000H
+1425  09BC 2B                   dec  hl
+1426  09BD 7C                   ld   a,h
+1427  09BE FE 40                cp   HIGH_START>>8
+1428  09C0 30 E9                jr   nc,.m4
+1429  09C2
+1430  09C2 21 BF FF             ld   hl,HIGH_END            ; E5: desc(r0,w1,w0)
+1431  09C5 7E           .m5:    ld   a,(hl)
+1432  09C6 B7                   or   a
+1433  09C7 28 06                jr   z,.r0c
+1434  09C9 16 00                ld   d,000H
+1435  09CB 5F                   ld   e,a
+1436  09CC CD B6 07             call SEND_ERR_LINE
+1437  09CF 36 FF        .r0c:   ld   (hl),0FFH
+1438  09D1 36 00                ld   (hl),000H
+1439  09D3 2B                   dec  hl
+1440  09D4 7C                   ld   a,h
+1441  09D5 FE 40                cp   HIGH_START>>8
+1442  09D7 30 EC                jr   nc,.m5
+1443  09D9
+1444  09D9 CD A2 07             call PASS_DONE
+1445  09DC C9                   ret
+1446  09DD
+1447  09DD              ; ============================================================
+1448  09DD              ; P5: Moving inversions
+1449  09DD              ; Pro kazde P in {00H,FFH,55H,AAH}: fill(P); asc(rP,w!P); desc(r!P,wP)
+1450  09DD              ; C = aktualni pozadi P (SEND_ERR_LINE zachovava BC)
+1451  09DD              ; ============================================================
+1452  09DD
+1453  09DD              P5_TEST:
+1454  09DD CD 97 07             call PASS_INIT
+1455  09E0
+1456  09E0 06 04                ld   b,4
+1457  09E2 21 9F 0A             ld   hl,P5_BKGND
+1458  09E5
+1459  09E5 C5           .bg:    push bc
+1460  09E6 E5                   push hl
+1461  09E7 4E                   ld   c,(hl)
+1462  09E8
+1463  09E8 21 00 40             ld   hl,HIGH_START          ; fill P
+1464  09EB 71           .fill:  ld   (hl),c
+1465  09EC 23                   inc  hl
+1466  09ED 7C                   ld   a,h
+1467  09EE FE FF                cp   0FFH
+1468  09F0 38 F9                jr   c,.fill
+1469  09F2 7D                   ld   a,l
+1470  09F3 FE C0                cp   STACK_BLOCK_START & 0FFH
+1471  09F5 38 F4                jr   c,.fill
+1472  09F7
+1473  09F7 21 00 40             ld   hl,HIGH_START          ; asc(rP, w!P)
+1474  09FA 7E           .fwd:   ld   a,(hl)
+1475  09FB B9                   cp   c
+1476  09FC 28 05                jr   z,.fwdok
+1477  09FE 51                   ld   d,c
+1478  09FF 5F                   ld   e,a
+1479  0A00 CD B6 07             call SEND_ERR_LINE
+1480  0A03 79           .fwdok: ld   a,c
+1481  0A04 2F                   cpl
+1482  0A05 77                   ld   (hl),a
+1483  0A06 23                   inc  hl
+1484  0A07 7C                   ld   a,h
+1485  0A08 FE FF                cp   0FFH
+1486  0A0A 38 EE                jr   c,.fwd
+1487  0A0C 7D                   ld   a,l
+1488  0A0D FE C0                cp   STACK_BLOCK_START & 0FFH
+1489  0A0F 38 E9                jr   c,.fwd
+1490  0A11
+1491  0A11 21 BF FF             ld   hl,HIGH_END            ; desc(r!P, wP)
+1492  0A14 79           .bwd:   ld   a,c
+1493  0A15 2F                   cpl
+1494  0A16 57                   ld   d,a                    ; D = !P = expected
+1495  0A17 7E                   ld   a,(hl)
+1496  0A18 BA                   cp   d
+1497  0A19 28 04                jr   z,.bwdok
+1498  0A1B 5F                   ld   e,a
+1499  0A1C CD B6 07             call SEND_ERR_LINE
+1500  0A1F 71           .bwdok: ld   (hl),c
+1501  0A20 2B                   dec  hl
+1502  0A21 7C                   ld   a,h
+1503  0A22 FE 40                cp   HIGH_START>>8
+1504  0A24 30 EE                jr   nc,.bwd
+1505  0A26
+1506  0A26 E1                   pop  hl
+1507  0A27 23                   inc  hl
+1508  0A28 C1                   pop  bc
+1509  0A29 10 BA                djnz .bg
+1510  0A2B
+1511  0A2B                      ; --- 5. pruchod: fyzicky checkerboard A5^A10 (moving inversions) ---
+1512  0A2B                      ; Pozadi P = CHECKER_PATTERN(adresa) misto konstanty. V *ok vetvich
+1513  0A2B                      ; se P prepocita z HL (SEND_ERR_LINE zachova HL), aby to bylo korektni
+1514  0A2B                      ; i po chybe. Makro nici jen A; C drzi ocekavanou hodnotu pro chybu.
+1515  0A2B 21 00 40             ld   hl,HIGH_START          ; fill P
+1516  0A2E              .cfill: CHECKER_PATTERN
+1516  0A2E 7C          >        ld   a,h
+1516  0A2F 87          >        add  a,a
+1516  0A30 87          >        add  a,a
+1516  0A31 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1516  0A32 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1516  0A33 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1516  0A35 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1516  0A37 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1517  0A38 77                   ld   (hl),a
+1518  0A39 23                   inc  hl
+1519  0A3A 7C                   ld   a,h
+1520  0A3B FE FF                cp   0FFH
+1521  0A3D 38 EF                jr   c,.cfill
+1522  0A3F 7D                   ld   a,l
+1523  0A40 FE C0                cp   STACK_BLOCK_START & 0FFH
+1524  0A42 38 EA                jr   c,.cfill
+1525  0A44
+1526  0A44 21 00 40             ld   hl,HIGH_START          ; asc(rP, w!P)
+1527  0A47              .cfwd:  CHECKER_PATTERN
+1527  0A47 7C          >        ld   a,h
+1527  0A48 87          >        add  a,a
+1527  0A49 87          >        add  a,a
+1527  0A4A 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1527  0A4B AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1527  0A4C E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1527  0A4E C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1527  0A50 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1528  0A51 4F                   ld   c,a                    ; C = P = ocekavana
+1529  0A52 7E                   ld   a,(hl)
+1530  0A53 B9                   cp   c
+1531  0A54 28 05                jr   z,.cfwdok
+1532  0A56 51                   ld   d,c
+1533  0A57 5F                   ld   e,a
+1534  0A58 CD B6 07             call SEND_ERR_LINE
+1535  0A5B              .cfwdok: CHECKER_PATTERN            ; prepocti P (HL zachovano)
+1535  0A5B 7C          >        ld   a,h
+1535  0A5C 87          >        add  a,a
+1535  0A5D 87          >        add  a,a
+1535  0A5E 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1535  0A5F AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1535  0A60 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1535  0A62 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1535  0A64 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1536  0A65 2F                   cpl                         ; !P
+1537  0A66 77                   ld   (hl),a
+1538  0A67 23                   inc  hl
+1539  0A68 7C                   ld   a,h
+1540  0A69 FE FF                cp   0FFH
+1541  0A6B 38 DA                jr   c,.cfwd
+1542  0A6D 7D                   ld   a,l
+1543  0A6E FE C0                cp   STACK_BLOCK_START & 0FFH
+1544  0A70 38 D5                jr   c,.cfwd
+1545  0A72
+1546  0A72 21 BF FF             ld   hl,HIGH_END            ; desc(r!P, wP)
+1547  0A75              .cbwd:  CHECKER_PATTERN
+1547  0A75 7C          >        ld   a,h
+1547  0A76 87          >        add  a,a
+1547  0A77 87          >        add  a,a
+1547  0A78 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1547  0A79 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1547  0A7A E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1547  0A7C C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1547  0A7E 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1548  0A7F 2F                   cpl
+1549  0A80 4F                   ld   c,a                    ; C = !P = ocekavana
+1550  0A81 7E                   ld   a,(hl)
+1551  0A82 B9                   cp   c
+1552  0A83 28 05                jr   z,.cbwdok
+1553  0A85 51                   ld   d,c
+1554  0A86 5F                   ld   e,a
+1555  0A87 CD B6 07             call SEND_ERR_LINE
+1556  0A8A              .cbwdok: CHECKER_PATTERN            ; prepocti P
+1556  0A8A 7C          >        ld   a,h
+1556  0A8B 87          >        add  a,a
+1556  0A8C 87          >        add  a,a
+1556  0A8D 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1556  0A8E AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1556  0A8F E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1556  0A91 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1556  0A93 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1557  0A94 77                   ld   (hl),a                 ; zapis P
+1558  0A95 2B                   dec  hl
+1559  0A96 7C                   ld   a,h
+1560  0A97 FE 40                cp   HIGH_START>>8
+1561  0A99 30 DA                jr   nc,.cbwd
+1562  0A9B
+1563  0A9B CD A2 07             call PASS_DONE
+1564  0A9E C9                   ret
+1565  0A9F
+1566  0A9F 00 FF 55 AA  P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
+1567  0AA3
+1568  0AA3              ; ============================================================
+1569  0AA3              ; Faze 2 — relokace do horni RAM, test dolni RAM (0000H-BFFFH)
+1570  0AA3              ; ============================================================
+1571  0AA3
+1572  0AA3              phase2:
+1573  0AA3 21 B1 0A             ld   hl,RELOC_SRC
+1574  0AA6 11 00 C0             ld   de,RELOC_DST
+1575  0AA9 01 A6 04             ld   bc,RELOC_END - RELOC_SRC
+1576  0AAC ED B0                ldir
+1577  0AAE C3 00 C0             jp   RELOC_DST
+1578  0AB1
+1579  0AB1              RELOC_SRC:
+1580  0AB1                      DISP RELOC_DST
+1581  C000
+1582  C000              p2_start:
+1583  C000                  IFDEF RETENTION
+1584  C000 FD 21 00 00          ld   iy,0                   ; NMI behem faze 2 = restart
+1585  C004                  ENDIF
+1586  C004 3E 02                ld   a,CTRL_RAM
+1587  C006 D3 03                out  (PORT3),a              ; MP1=1: ROM odpojena, dolni RAM aktivni
+1588  C008
+1589  C008 CD 11 C3             call p2_install_nmi
+1590  C00B
+1591  C00B                  IFDEF SERIAL
+1592  C00B 11 30 C4             ld   de,p2_MSG_P1
+1593  C00E CD B4 C3             call p2_SENDSTR
+1594  C011                  ENDIF
+1595  C011 CD 69 C0             call p2_P1_TEST
+1596  C014
+1597  C014                  IFDEF SERIAL
+1598  C014 11 4C C4             ld   de,p2_MSG_P2
+1599  C017 CD B4 C3             call p2_SENDSTR
+1600  C01A                  ENDIF
+1601  C01A CD DE C0             call p2_P2_TEST
+1602  C01D
+1603  C01D                  IFDEF SERIAL
+1604  C01D 11 62 C4             ld   de,p2_MSG_P3
+1605  C020 CD B4 C3             call p2_SENDSTR
+1606  C023                  ENDIF
+1607  C023 CD 0B C1             call p2_P3_TEST
+1608  C026
+1609  C026                  IFDEF SERIAL
+1610  C026 11 79 C4             ld   de,p2_MSG_P4
+1611  C029 CD B4 C3             call p2_SENDSTR
+1612  C02C                  ENDIF
+1613  C02C CD 98 C1             call p2_P4_TEST
+1614  C02F
+1615  C02F                  IFDEF SERIAL
+1616  C02F 11 90 C4             ld   de,p2_MSG_P5
+1617  C032 CD B4 C3             call p2_SENDSTR
+1618  C035                  ENDIF
+1619  C035 CD 30 C2             call p2_P5_TEST
+1620  C038
+1621  C038                  IFDEF SERIAL
+1622  C038 11 0A C4             ld   de,p2_MSG_DONE
+1623  C03B CD B4 C3             call p2_SENDSTR
+1624  C03E 2A C1 FF             ld   hl,(ERR_TOTAL)
+1625  C041 CD E8 C3             call p2_SENDHEX16
+1626  C044 CD F3 C3             call p2_SENDCRLF
+1627  C047 11 1D C4             ld   de,p2_MSG_HALT
+1628  C04A CD B4 C3             call p2_SENDSTR
+1629  C04D                      ; LED: zelena vzdy, zluta jen pri chybe
+1630  C04D 7C                   ld   a,h
+1631  C04E B5                   or   l
+1632  C04F 3E 0C                ld   a,0CH              ; zelena=on, zluta=on (chyba)
+1633  C051 20 02                jr   nz,p2_halt
+1634  C053 F6 02                or   02H                ; bez chyby: bit1=1 → zluta=off (0x0E)
+1635  C055              p2_halt:
+1636  C055 D3 0A                out  (PORT10),a
+1637  C057                  ELSE
+1638  C057 ~            p2_halt:
+1639  C057                  ENDIF
+1640  C057 3E 00                ld   a,CTRL_ROM
+1641  C059 D3 03                out  (PORT3),a              ; MP1=0: ROM zpet na 0000H-3FFFH
+1642  C05B                  IFDEF RETENTION
+1643  C05B FD 21 14 02          ld   iy,p6_retention        ; od ted NMI z blink_diag spusti retencni test
+1644  C05F DD 21 00 00          ld   ix,0                   ; krok sweepu k=0; IXL=0 (P0-P5 bez hlavicky)
+1645  C063                  ENDIF
+1646  C063 3A C0 FF             ld   a,(ERR_BITS)
+1647  C066 C3 B2 01             jp   blink_diag             ; ROM rutina; nikdy nevrati
+1648  C069
+1649  C069              ; --- P1 (low 0000-BFFF) ---
+1650  C069
+1651  C069              p2_P1_TEST:
+1652  C069 CD EF C2             call p2_PASS_INIT
+1653  C06C
+1654  C06C                      ; --- prubeh 1: zapis vzoru, overeni ---
+1655  C06C 21 00 00             ld   hl,LOW_START
+1656  C06F 01 00 C0             ld   bc,0C000H
+1657  C072              .w1:    CHECKER_PATTERN
+1657  C072 7C          >        ld   a,h
+1657  C073 87          >        add  a,a
+1657  C074 87          >        add  a,a
+1657  C075 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1657  C076 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1657  C077 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1657  C079 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1657  C07B 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1658  C07C 77                   ld   (hl),a
+1659  C07D 23                   inc  hl
+1660  C07E 0B                   dec  bc
+1661  C07F 78                   ld   a,b
+1662  C080 B1                   or   c
+1663  C081 20 EF                jr   nz,.w1
+1664  C083
+1665  C083 21 00 00             ld   hl,LOW_START
+1666  C086 01 00 C0             ld   bc,0C000H
+1667  C089              .v1:    CHECKER_PATTERN
+1667  C089 7C          >        ld   a,h
+1667  C08A 87          >        add  a,a
+1667  C08B 87          >        add  a,a
+1667  C08C 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1667  C08D AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1667  C08E E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1667  C090 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1667  C092 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1668  C093 57                   ld   d,a            ; ocekavana hodnota
+1669  C094 7E                   ld   a,(hl)
+1670  C095 BA                   cp   d
+1671  C096 28 04                jr   z,.ok1
+1672  C098 5F                   ld   e,a
+1673  C099 CD 2C C3             call p2_SEND_ERR_LINE
+1674  C09C 23           .ok1:   inc  hl
+1675  C09D 0B                   dec  bc
+1676  C09E 78                   ld   a,b
+1677  C09F B1                   or   c
+1678  C0A0 20 E7                jr   nz,.v1
+1679  C0A2
+1680  C0A2                      ; --- prubeh 2: invertovany vzor, overeni ---
+1681  C0A2 21 00 00             ld   hl,LOW_START
+1682  C0A5 01 00 C0             ld   bc,0C000H
+1683  C0A8              .w2:    CHECKER_PATTERN
+1683  C0A8 7C          >        ld   a,h
+1683  C0A9 87          >        add  a,a
+1683  C0AA 87          >        add  a,a
+1683  C0AB 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1683  C0AC AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1683  C0AD E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1683  C0AF C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1683  C0B1 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1684  C0B2 2F                   cpl
+1685  C0B3 77                   ld   (hl),a
+1686  C0B4 23                   inc  hl
+1687  C0B5 0B                   dec  bc
+1688  C0B6 78                   ld   a,b
+1689  C0B7 B1                   or   c
+1690  C0B8 20 EE                jr   nz,.w2
+1691  C0BA
+1692  C0BA 21 00 00             ld   hl,LOW_START
+1693  C0BD 01 00 C0             ld   bc,0C000H
+1694  C0C0              .v2:    CHECKER_PATTERN
+1694  C0C0 7C          >        ld   a,h
+1694  C0C1 87          >        add  a,a
+1694  C0C2 87          >        add  a,a
+1694  C0C3 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+1694  C0C4 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+1694  C0C5 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+1694  C0C7 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+1694  C0C9 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+1695  C0CA 2F                   cpl
+1696  C0CB 57                   ld   d,a            ; ocekavana hodnota (invertovana)
+1697  C0CC 7E                   ld   a,(hl)
+1698  C0CD BA                   cp   d
+1699  C0CE 28 04                jr   z,.ok2
+1700  C0D0 5F                   ld   e,a
+1701  C0D1 CD 2C C3             call p2_SEND_ERR_LINE
+1702  C0D4 23           .ok2:   inc  hl
+1703  C0D5 0B                   dec  bc
+1704  C0D6 78                   ld   a,b
+1705  C0D7 B1                   or   c
+1706  C0D8 20 E6                jr   nz,.v2
+1707  C0DA
+1708  C0DA CD FA C2             call p2_PASS_DONE
+1709  C0DD C9                   ret
+1710  C0DE
+1711  C0DE              ; --- P2 (low) ---
+1712  C0DE
+1713  C0DE              p2_P2_TEST:
+1714  C0DE CD EF C2             call p2_PASS_INIT
+1715  C0E1
+1716  C0E1 21 00 00             ld   hl,LOW_START
+1717  C0E4 01 00 C0             ld   bc,0C000H
+1718  C0E7 7C           .write: ld   a,h
+1719  C0E8 AD                   xor  l
+1720  C0E9 77                   ld   (hl),a
+1721  C0EA 23                   inc  hl
+1722  C0EB 0B                   dec  bc
+1723  C0EC 78                   ld   a,b
+1724  C0ED B1                   or   c
+1725  C0EE 20 F7                jr   nz,.write
+1726  C0F0
+1727  C0F0 21 00 00             ld   hl,LOW_START
+1728  C0F3 01 00 C0             ld   bc,0C000H
+1729  C0F6              .verify:
+1730  C0F6 7C                   ld   a,h
+1731  C0F7 AD                   xor  l
+1732  C0F8 57                   ld   d,a
+1733  C0F9 7E                   ld   a,(hl)
+1734  C0FA BA                   cp   d
+1735  C0FB 28 04                jr   z,.ok
+1736  C0FD 5F                   ld   e,a
+1737  C0FE CD 2C C3             call p2_SEND_ERR_LINE
+1738  C101 23           .ok:    inc  hl
+1739  C102 0B                   dec  bc
+1740  C103 78                   ld   a,b
+1741  C104 B1                   or   c
+1742  C105 20 EF                jr   nz,.verify
+1743  C107
+1744  C107 CD FA C2             call p2_PASS_DONE
+1745  C10A C9                   ret
+1746  C10B
+1747  C10B              ; --- P3 March C- (low) ---
+1748  C10B
+1749  C10B              p2_P3_TEST:
+1750  C10B CD EF C2             call p2_PASS_INIT
+1751  C10E
+1752  C10E 21 00 00             ld   hl,LOW_START           ; E1: asc(w0)
+1753  C111 01 00 C0             ld   bc,0C000H
+1754  C114 36 00        .m1:    ld   (hl),000H
+1755  C116 23                   inc  hl
+1756  C117 0B                   dec  bc
+1757  C118 78                   ld   a,b
+1758  C119 B1                   or   c
+1759  C11A 20 F8                jr   nz,.m1
+1760  C11C
+1761  C11C 21 00 00             ld   hl,LOW_START           ; E2: asc(r0,w1)
+1762  C11F 01 00 C0             ld   bc,0C000H
+1763  C122 7E           .m2:    ld   a,(hl)
+1764  C123 B7                   or   a
+1765  C124 28 06                jr   z,.m2ok
+1766  C126 16 00                ld   d,000H
+1767  C128 5F                   ld   e,a
+1768  C129 CD 2C C3             call p2_SEND_ERR_LINE
+1769  C12C 36 FF        .m2ok:  ld   (hl),0FFH
+1770  C12E 23                   inc  hl
+1771  C12F 0B                   dec  bc
+1772  C130 78                   ld   a,b
+1773  C131 B1                   or   c
+1774  C132 20 EE                jr   nz,.m2
+1775  C134
+1776  C134 21 00 00             ld   hl,LOW_START           ; E3: asc(r1,w0)
+1777  C137 01 00 C0             ld   bc,0C000H
+1778  C13A 7E           .m3:    ld   a,(hl)
+1779  C13B FE FF                cp   0FFH
+1780  C13D 28 06                jr   z,.m3ok
+1781  C13F 16 FF                ld   d,0FFH
+1782  C141 5F                   ld   e,a
+1783  C142 CD 2C C3             call p2_SEND_ERR_LINE
+1784  C145 36 00        .m3ok:  ld   (hl),000H
+1785  C147 23                   inc  hl
+1786  C148 0B                   dec  bc
+1787  C149 78                   ld   a,b
+1788  C14A B1                   or   c
+1789  C14B 20 ED                jr   nz,.m3
+1790  C14D
+1791  C14D 21 FF BF             ld   hl,LOW_END             ; E4: desc(r0,w1)
+1792  C150 01 00 C0             ld   bc,0C000H
+1793  C153 7E           .m4:    ld   a,(hl)
+1794  C154 B7                   or   a
+1795  C155 28 06                jr   z,.m4ok
+1796  C157 16 00                ld   d,000H
+1797  C159 5F                   ld   e,a
+1798  C15A CD 2C C3             call p2_SEND_ERR_LINE
+1799  C15D 36 FF        .m4ok:  ld   (hl),0FFH
+1800  C15F 2B                   dec  hl
+1801  C160 0B                   dec  bc
+1802  C161 78                   ld   a,b
+1803  C162 B1                   or   c
+1804  C163 20 EE                jr   nz,.m4
+1805  C165
+1806  C165 21 FF BF             ld   hl,LOW_END             ; E5: desc(r1,w0)
+1807  C168 01 00 C0             ld   bc,0C000H
+1808  C16B 7E           .m5:    ld   a,(hl)
+1809  C16C FE FF                cp   0FFH
+1810  C16E 28 06                jr   z,.m5ok
+1811  C170 16 FF                ld   d,0FFH
+1812  C172 5F                   ld   e,a
+1813  C173 CD 2C C3             call p2_SEND_ERR_LINE
+1814  C176 36 00        .m5ok:  ld   (hl),000H
+1815  C178 2B                   dec  hl
+1816  C179 0B                   dec  bc
+1817  C17A 78                   ld   a,b
+1818  C17B B1                   or   c
+1819  C17C 20 ED                jr   nz,.m5
+1820  C17E
+1821  C17E 21 00 00             ld   hl,LOW_START           ; E6: asc(r0)
+1822  C181 01 00 C0             ld   bc,0C000H
+1823  C184 7E           .m6:    ld   a,(hl)
+1824  C185 B7                   or   a
+1825  C186 28 06                jr   z,.m6ok
+1826  C188 16 00                ld   d,000H
+1827  C18A 5F                   ld   e,a
+1828  C18B CD 2C C3             call p2_SEND_ERR_LINE
+1829  C18E 23           .m6ok:  inc  hl
+1830  C18F 0B                   dec  bc
+1831  C190 78                   ld   a,b
+1832  C191 B1                   or   c
+1833  C192 20 F0                jr   nz,.m6
+1834  C194
+1835  C194 CD FA C2             call p2_PASS_DONE
+1836  C197 C9                   ret
+1837  C198
+1838  C198              ; --- P4 March B (low) ---
+1839  C198
+1840  C198              p2_P4_TEST:
+1841  C198 CD EF C2             call p2_PASS_INIT
+1842  C19B
+1843  C19B 21 00 00             ld   hl,LOW_START           ; E1: asc(w0)
+1844  C19E 01 00 C0             ld   bc,0C000H
+1845  C1A1 36 00        .m1:    ld   (hl),000H
+1846  C1A3 23                   inc  hl
+1847  C1A4 0B                   dec  bc
+1848  C1A5 78                   ld   a,b
+1849  C1A6 B1                   or   c
+1850  C1A7 20 F8                jr   nz,.m1
+1851  C1A9
+1852  C1A9 21 00 00             ld   hl,LOW_START           ; E2: asc(r0,w1,r1,w0,r0,w1)
+1853  C1AC 01 00 C0             ld   bc,0C000H
+1854  C1AF 7E           .m2:    ld   a,(hl)
+1855  C1B0 B7                   or   a
+1856  C1B1 28 06                jr   z,.r0a
+1857  C1B3 16 00                ld   d,000H
+1858  C1B5 5F                   ld   e,a
+1859  C1B6 CD 2C C3             call p2_SEND_ERR_LINE
+1860  C1B9 36 FF        .r0a:   ld   (hl),0FFH
+1861  C1BB 7E                   ld   a,(hl)
+1862  C1BC FE FF                cp   0FFH
+1863  C1BE 28 06                jr   z,.r1a
+1864  C1C0 16 FF                ld   d,0FFH
+1865  C1C2 5F                   ld   e,a
+1866  C1C3 CD 2C C3             call p2_SEND_ERR_LINE
+1867  C1C6 36 00        .r1a:   ld   (hl),000H
+1868  C1C8 7E                   ld   a,(hl)
+1869  C1C9 B7                   or   a
+1870  C1CA 28 06                jr   z,.r0b
+1871  C1CC 16 00                ld   d,000H
+1872  C1CE 5F                   ld   e,a
+1873  C1CF CD 2C C3             call p2_SEND_ERR_LINE
+1874  C1D2 36 FF        .r0b:   ld   (hl),0FFH
+1875  C1D4 23                   inc  hl
+1876  C1D5 0B                   dec  bc
+1877  C1D6 78                   ld   a,b
+1878  C1D7 B1                   or   c
+1879  C1D8 20 D5                jr   nz,.m2
+1880  C1DA
+1881  C1DA 21 00 00             ld   hl,LOW_START           ; E3: asc(r1,w0,w1)
+1882  C1DD 01 00 C0             ld   bc,0C000H
+1883  C1E0 7E           .m3:    ld   a,(hl)
+1884  C1E1 FE FF                cp   0FFH
+1885  C1E3 28 06                jr   z,.r1b
+1886  C1E5 16 FF                ld   d,0FFH
+1887  C1E7 5F                   ld   e,a
+1888  C1E8 CD 2C C3             call p2_SEND_ERR_LINE
+1889  C1EB 36 00        .r1b:   ld   (hl),000H
+1890  C1ED 36 FF                ld   (hl),0FFH
+1891  C1EF 23                   inc  hl
+1892  C1F0 0B                   dec  bc
+1893  C1F1 78                   ld   a,b
+1894  C1F2 B1                   or   c
+1895  C1F3 20 EB                jr   nz,.m3
+1896  C1F5
+1897  C1F5 21 FF BF             ld   hl,LOW_END             ; E4: desc(r1,w0,w1,w0)
+1898  C1F8 01 00 C0             ld   bc,0C000H
+1899  C1FB 7E           .m4:    ld   a,(hl)
+1900  C1FC FE FF                cp   0FFH
+1901  C1FE 28 06                jr   z,.r1c
+1902  C200 16 FF                ld   d,0FFH
+1903  C202 5F                   ld   e,a
+1904  C203 CD 2C C3             call p2_SEND_ERR_LINE
+1905  C206 36 00        .r1c:   ld   (hl),000H
+1906  C208 36 FF                ld   (hl),0FFH
+1907  C20A 36 00                ld   (hl),000H
+1908  C20C 2B                   dec  hl
+1909  C20D 0B                   dec  bc
+1910  C20E 78                   ld   a,b
+1911  C20F B1                   or   c
+1912  C210 20 E9                jr   nz,.m4
+1913  C212
+1914  C212 21 FF BF             ld   hl,LOW_END             ; E5: desc(r0,w1,w0)
+1915  C215 01 00 C0             ld   bc,0C000H
+1916  C218 7E           .m5:    ld   a,(hl)
+1917  C219 B7                   or   a
+1918  C21A 28 06                jr   z,.r0c
+1919  C21C 16 00                ld   d,000H
+1920  C21E 5F                   ld   e,a
+1921  C21F CD 2C C3             call p2_SEND_ERR_LINE
+1922  C222 36 FF        .r0c:   ld   (hl),0FFH
+1923  C224 36 00                ld   (hl),000H
+1924  C226 2B                   dec  hl
+1925  C227 0B                   dec  bc
+1926  C228 78                   ld   a,b
+1927  C229 B1                   or   c
+1928  C22A 20 EC                jr   nz,.m5
+1929  C22C
+1930  C22C CD FA C2             call p2_PASS_DONE
+1931  C22F C9                   ret
+1932  C230
+1933  C230              ; --- P5 Moving inversions (low) ---
+1934  C230
+1935  C230              p2_P5_TEST:
+1936  C230 CD EF C2             call p2_PASS_INIT
+1937  C233
+1938  C233 06 04                ld   b,4
+1939  C235 21 EB C2             ld   hl,p2_P5_BKGND
+1940  C238
+1941  C238 C5           .bg:    push bc
+1942  C239 E5                   push hl
+1943  C23A 7E                   ld   a,(hl)
+1944  C23B 57                   ld   d,a                    ; D = vzor pozadi
+1945  C23C
+1946  C23C 21 00 00             ld   hl,LOW_START           ; fill P
+1947  C23F 01 00 C0             ld   bc,0C000H
+1948  C242 72           .fill:  ld   (hl),d
+1949  C243 23                   inc  hl
+1950  C244 0B                   dec  bc
+1951  C245 78                   ld   a,b
+1952  C246 B1                   or   c
+1953  C247 20 F9                jr   nz,.fill
+1954  C249
+1955  C249 21 00 00             ld   hl,LOW_START           ; asc(rP, w!P)
+1956  C24C 01 00 C0             ld   bc,0C000H
+1957  C24F 7E           .fwd:   ld   a,(hl)
+1958  C250 BA                   cp   d
+1959  C251 28 04                jr   z,.fwdok
+1960  C253 5F                   ld   e,a
+1961  C254 CD 2C C3             call p2_SEND_ERR_LINE       ; zachovava DE → D zustava = vzor
+1962  C257 7A           .fwdok: ld   a,d
+1963  C258 2F                   cpl
+1964  C259 77                   ld   (hl),a
+1965  C25A 23                   inc  hl
+1966  C25B 0B                   dec  bc
+1967  C25C 78                   ld   a,b
+1968  C25D B1                   or   c
+1969  C25E 20 EF                jr   nz,.fwd
+1970  C260
+1971  C260 21 FF BF             ld   hl,LOW_END             ; desc(r!P, wP)
+1972  C263 01 00 C0             ld   bc,0C000H
+1973  C266 7A           .bwd:   ld   a,d
+1974  C267 2F                   cpl
+1975  C268 5F                   ld   e,a                    ; E = ocekavana = CPL(vzor)
+1976  C269 7E                   ld   a,(hl)
+1977  C26A BB                   cp   e
+1978  C26B 28 07                jr   z,.bwdok
+1979  C26D D5                   push de                     ; zachovej D=vzor
+1980  C26E 53                   ld   d,e                    ; D = ocekavana = CPL(vzor)
+1981  C26F 5F                   ld   e,a                    ; E = nactena
+1982  C270 CD 2C C3             call p2_SEND_ERR_LINE
+1983  C273 D1                   pop  de                     ; obnov D=vzor
+1984  C274 72           .bwdok: ld   (hl),d
+1985  C275 2B                   dec  hl
+1986  C276 0B                   dec  bc
+1987  C277 78                   ld   a,b
+1988  C278 B1                   or   c
+1989  C279 20 EB                jr   nz,.bwd
+1990  C27B
+1991  C27B E1                   pop  hl
+1992  C27C 23                   inc  hl
+1993  C27D C1                   pop  bc
+1994  C27E 10 B8                djnz .bg
+1995  C280
+1996  C280                      ; --- 5. pruchod: fyzicky checkerboard A5^A10 (moving inversions) ---
+1997  C280                      ; Meze pres HL+A (uvolni BC), pozadi P = CHECKER_PATTERN(adresa),
+1998  C280                      ; v *ok vetvich prepocteno z HL (p2_SEND_ERR_LINE zachova HL). Makro nici A.
+1999  C280 21 00 00             ld   hl,LOW_START           ; fill P
+2000  C283              .cfill: CHECKER_PATTERN
+2000  C283 7C          >        ld   a,h
+2000  C284 87          >        add  a,a
+2000  C285 87          >        add  a,a
+2000  C286 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+2000  C287 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+2000  C288 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+2000  C28A C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+2000  C28C 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+2001  C28D 77                   ld   (hl),a
+2002  C28E 23                   inc  hl
+2003  C28F 7C                   ld   a,h
+2004  C290 FE C0                cp   0C0H                   ; LOW_END+1 = C000H
+2005  C292 38 EF                jr   c,.cfill
+2006  C294
+2007  C294 21 00 00             ld   hl,LOW_START           ; asc(rP, w!P)
+2008  C297              .cfwd:  CHECKER_PATTERN
+2008  C297 7C          >        ld   a,h
+2008  C298 87          >        add  a,a
+2008  C299 87          >        add  a,a
+2008  C29A 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+2008  C29B AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+2008  C29C E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+2008  C29E C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+2008  C2A0 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+2009  C2A1 4F                   ld   c,a
+2010  C2A2 7E                   ld   a,(hl)
+2011  C2A3 B9                   cp   c
+2012  C2A4 28 05                jr   z,.cfwdok
+2013  C2A6 51                   ld   d,c
+2014  C2A7 5F                   ld   e,a
+2015  C2A8 CD 2C C3             call p2_SEND_ERR_LINE
+2016  C2AB              .cfwdok: CHECKER_PATTERN            ; prepocti P (HL zachovano)
+2016  C2AB 7C          >        ld   a,h
+2016  C2AC 87          >        add  a,a
+2016  C2AD 87          >        add  a,a
+2016  C2AE 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+2016  C2AF AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+2016  C2B0 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+2016  C2B2 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+2016  C2B4 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+2017  C2B5 2F                   cpl
+2018  C2B6 77                   ld   (hl),a
+2019  C2B7 23                   inc  hl
+2020  C2B8 7C                   ld   a,h
+2021  C2B9 FE C0                cp   0C0H
+2022  C2BB 38 DA                jr   c,.cfwd
+2023  C2BD
+2024  C2BD 21 FF BF             ld   hl,LOW_END             ; desc(r!P, wP)
+2025  C2C0              .cbwd:  CHECKER_PATTERN
+2025  C2C0 7C          >        ld   a,h
+2025  C2C1 87          >        add  a,a
+2025  C2C2 87          >        add  a,a
+2025  C2C3 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+2025  C2C4 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+2025  C2C5 E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+2025  C2C7 C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+2025  C2C9 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+2026  C2CA 2F                   cpl
+2027  C2CB 4F                   ld   c,a
+2028  C2CC 7E                   ld   a,(hl)
+2029  C2CD B9                   cp   c
+2030  C2CE 28 05                jr   z,.cbwdok
+2031  C2D0 51                   ld   d,c
+2032  C2D1 5F                   ld   e,a
+2033  C2D2 CD 2C C3             call p2_SEND_ERR_LINE
+2034  C2D5              .cbwdok: CHECKER_PATTERN            ; prepocti P
+2034  C2D5 7C          >        ld   a,h
+2034  C2D6 87          >        add  a,a
+2034  C2D7 87          >        add  a,a
+2034  C2D8 87          >        add  a,a            ; bit2(H)=A10 -> bit5
+2034  C2D9 AD          >        xor  l              ; bit5 = A10 ^ A5 (ostatni bity smeti)
+2034  C2DA E6 20       >        and  020H           ; izoluj bit5 -> 000H / 020H
+2034  C2DC C6 E0       >        add  a,0E0H         ; 020H -> preteceni (carry), 000H -> bez carry
+2034  C2DE 9F          >        sbc  a,a            ; carry? 0FFH : 000H
+2035  C2DF 77                   ld   (hl),a
+2036  C2E0 7C                   ld   a,h
+2037  C2E1 B5                   or   l
+2038  C2E2 28 03                jr   z,.cp5done             ; zpracovano 0000H, konec
+2039  C2E4 2B                   dec  hl
+2040  C2E5 18 D9                jr   .cbwd
+2041  C2E7              .cp5done:
+2042  C2E7
+2043  C2E7 CD FA C2             call p2_PASS_DONE
+2044  C2EA C9                   ret
+2045  C2EB
+2046  C2EB 00 FF 55 AA  p2_P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
+2047  C2EF
+2048  C2EF              ; --- Pomocne rutiny (self-contained v reloc bloku) ---
+2049  C2EF
+2050  C2EF                  IFDEF SERIAL
+2051  C2EF
+2052  C2EF              p2_PASS_INIT:
+2053  C2EF AF                   xor  a
+2054  C2F0 32 C3 FF             ld   (ERR_PASS),a
+2055  C2F3 32 C4 FF             ld   (ERR_PASS+1),a
+2056  C2F6 32 C5 FF             ld   (ERR_SHOWN),a
+2057  C2F9 C9                   ret
+2058  C2FA
+2059  C2FA              p2_PASS_DONE:
+2060  C2FA D5                   push de
+2061  C2FB E5                   push hl
+2062  C2FC 11 02 C4             ld   de,p2_MSG_ERRORS
+2063  C2FF CD B4 C3             call p2_SENDSTR
+2064  C302 2A C3 FF             ld   hl,(ERR_PASS)
+2065  C305 CD E8 C3             call p2_SENDHEX16
+2066  C308 CD F3 C3             call p2_SENDCRLF
+2067  C30B E1                   pop  hl
+2068  C30C D1                   pop  de
+2069  C30D CD 11 C3             call p2_install_nmi
+2070  C310 C9                   ret
+2071  C311
+2072  C311                  ELSE
+2073  C311 ~
+2074  C311 ~            p2_PASS_INIT:
+2075  C311 ~                    ret
+2076  C311 ~
+2077  C311 ~            p2_PASS_DONE:
+2078  C311 ~                    call p2_install_nmi
+2079  C311 ~                    ret
+2080  C311 ~
+2081  C311                  ENDIF   ; SERIAL
+2082  C311
+2083  C311              ; Nainstaluje NMI handler do RAM na adresu 0066H.
+2084  C311              ; Handler: LD A,0FH / OUT (0AH),A / XOR A / OUT (03H),A / JP 0000H  (bez RETENTION, 10 bajtu)
+2085  C311              ;          LD A,0FH / OUT (0AH),A / XOR A / OUT (03H),A / JP (IY)   (s RETENTION, 9 bajtu)
+2086  C311              ; Po OUT (MP1=0) uz CPU cte bajty z ROM — ROM ma na 0066H identicky kod, takze
+2087  C311              ; zaverecny skok (JP 0000H, resp. JP (IY)) se provede spravne i z ROM.
+2088  C311              ; Predpoklad: ROM handler na 0066H musi byt bajt-po-bajtu stejny jako p2_NMI_CODE.
+2089  C311              p2_install_nmi:
+2090  C311 E5                   push hl
+2091  C312 D5                   push de
+2092  C313 C5                   push bc
+2093  C314 21 23 C3             ld   hl,p2_NMI_CODE
+2094  C317 11 66 00             ld   de,0066H
+2095  C31A 01 09 00             ld   bc,p2_NMI_CODE_END - p2_NMI_CODE
+2096  C31D ED B0                ldir
+2097  C31F C1                   pop  bc
+2098  C320 D1                   pop  de
+2099  C321 E1                   pop  hl
+2100  C322 C9                   ret
+2101  C323
+2102  C323              p2_NMI_CODE:
+2103  C323 3E 0F                DB   03EH, PORT10_IDLE  ; LD A,PORT10_IDLE  (LED off, zvuk off)
+2104  C325 D3 0A                DB   0D3H, PORT10       ; OUT (PORT10),A
+2105  C327 AF                   DB   0AFH               ; XOR A  (= CTRL_ROM = 0)
+2106  C328 D3 03                DB   0D3H, PORT3        ; OUT (PORT3),A
+2107  C32A                  IFDEF RETENTION
+2108  C32A FD E9                DB   0FDH, 0E9H         ; JP (IY) — bajt-identicke s ROM @0066H (RETENTION)
+2109  C32C                  ELSE
+2110  C32C ~                    DB   0C3H, 00H, 00H     ; JP 0000H
+2111  C32C                  ENDIF
+2112  C32C              p2_NMI_CODE_END:
+2113  C32C
+2114  C32C              ; p2_SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
+2115  C32C              ; Vzdy akumuluje D XOR E do ERR_BITS. Se SERIAL: tiskne radek.
+2116  C32C              ; Zachovava HL, DE i BC (BC nutne: p2 testy v nem drzi 16bit citac smycky!).
+2117  C32C              p2_SEND_ERR_LINE:
+2118  C32C                  IFDEF SERIAL
+2119  C32C C5                   push bc                     ; C se nici pres ld c,a nize — volajici na nem stavi
+2120  C32D E5                   push hl
+2121  C32E D5                   push de
+2122  C32F 7A                   ld   a,d
+2123  C330 AB                   xor  e
+2124  C331 4F                   ld   c,a
+2125  C332 3A C0 FF             ld   a,(ERR_BITS)
+2126  C335 B1                   or   c
+2127  C336 32 C0 FF             ld   (ERR_BITS),a
+2128  C339
+2129  C339 2A C1 FF             ld   hl,(ERR_TOTAL)
+2130  C33C 23                   inc  hl
+2131  C33D 22 C1 FF             ld   (ERR_TOTAL),hl
+2132  C340
+2133  C340 2A C3 FF             ld   hl,(ERR_PASS)
+2134  C343 23                   inc  hl
+2135  C344 22 C3 FF             ld   (ERR_PASS),hl
+2136  C347
+2137  C347 3A C5 FF             ld   a,(ERR_SHOWN)
+2138  C34A FE 10                cp   16
+2139  C34C 30 2A                jr   nc,.skip
+2140  C34E
+2141  C34E 3C                   inc  a
+2142  C34F 32 C5 FF             ld   (ERR_SHOWN),a
+2143  C352
+2144  C352 D1                   pop  de
+2145  C353 E1                   pop  hl
+2146  C354 D5                   push de
+2147  C355 E5                   push hl
+2148  C356 11 FF C3             ld   de,p2_MSG_ERR
+2149  C359 CD B4 C3             call p2_SENDSTR
+2150  C35C E1                   pop  hl
+2151  C35D CD E8 C3             call p2_SENDHEX16
+2152  C360 3E 20                ld   a,' '
+2153  C362 CD 7C C3             call p2_SENDBYTE
+2154  C365 D1                   pop  de
+2155  C366 7A                   ld   a,d
+2156  C367 CD C3 C3             call p2_SENDHEX8
+2157  C36A 3E 20                ld   a,' '
+2158  C36C CD 7C C3             call p2_SENDBYTE
+2159  C36F 7B                   ld   a,e
+2160  C370 CD C3 C3             call p2_SENDHEX8
+2161  C373 CD F3 C3             call p2_SENDCRLF
+2162  C376 C1                   pop  bc
+2163  C377 C9                   ret
+2164  C378
+2165  C378 D1           .skip:  pop  de
+2166  C379 E1                   pop  hl
+2167  C37A C1                   pop  bc
+2168  C37B C9                   ret
+2169  C37C                  ELSE
+2170  C37C ~                    push bc
+2171  C37C ~                    ld   a,d
+2172  C37C ~                    xor  e
+2173  C37C ~                    ld   c,a
+2174  C37C ~                    ld   a,(ERR_BITS)
+2175  C37C ~                    or   c
+2176  C37C ~                    ld   (ERR_BITS),a
+2177  C37C ~                    pop  bc
+2178  C37C ~                    ret
+2179  C37C                  ENDIF
+2180  C37C
+2181  C37C                  IFDEF SERIAL
+2182  C37C
+2183  C37C              p2_SENDBYTE:
+2184  C37C E5                   push hl
+2185  C37D C5                   push bc
+2186  C37E                      TX_BYTE_BLINK
+2186  C37E 6F          >        ld   l,a
+2186  C37F 0E 08       >        ld   c,08H
+2186  C381 3E 09       >        ld   a,PORT10_IDLE & ~06H   ; start bit: TX=space(bit2=0), yellow=on(bit1=0)
+2186  C383 D3 0A       >        out  (PORT10),a
+2186  C385 CB 05       >        rlc  l
+2186  C387 CB 05       >        rlc  l
+2186  C389 00          >        nop
+2186  C38A 00          >        nop
+2186  C38B             >.txb:
+2186  C38B             >        DELAYA Nb
+2186  C38B 3E 09       >        ld   a,Nb
+2186  C38D 3D          >.dla:   dec  a
+2186  C38E 20 FD       >        jr   nz,.dla
+2186  C390 7D          >        ld   a,l
+2186  C391 E6 04       >        and  04H                    ; izoluj TX bit (bit2)
+2186  C393 47          >        ld   b,a
+2186  C394 0F          >        rrca                        ; TX bit na bit1
+2186  C395 B0          >        or   b                      ; bit1 a bit2 oba = TX bit
+2186  C396 F6 09       >        or   PORT10_IDLE & ~06H
+2186  C398 D3 0A       >        out  (PORT10),a
+2186  C39A CB 0D       >        rrc  l
+2186  C39C 0D          >        dec  c
+2186  C39D 20 EC       >        jr   nz,.txb
+2186  C39F             >        DELAYA Nb
+2186  C39F 3E 09       >        ld   a,Nb
+2186  C3A1 3D          >.dla:   dec  a
+2186  C3A2 20 FD       >        jr   nz,.dla
+2186  C3A4 CB 0D       >        rrc  l
+2186  C3A6 CB 0D       >        rrc  l
+2186  C3A8 3E 0F       >        ld   a,PORT10_IDLE
+2186  C3AA D3 0A       >        out  (PORT10),a
+2186  C3AC             >        DELAYA Nstop
+2186  C3AC 3E 1A       >        ld   a,Nstop
+2186  C3AE 3D          >.dla:   dec  a
+2186  C3AF 20 FD       >        jr   nz,.dla
+2187  C3B1 C1                   pop  bc
+2188  C3B2 E1                   pop  hl
+2189  C3B3 C9                   ret
+2190  C3B4
+2191  C3B4              p2_SENDSTR:
+2192  C3B4 D5                   push de
+2193  C3B5 F5                   push af
+2194  C3B6 1A           .next:  ld   a,(de)
+2195  C3B7 B7                   or   a
+2196  C3B8 28 06                jr   z,.done
+2197  C3BA 13                   inc  de
+2198  C3BB CD 7C C3             call p2_SENDBYTE
+2199  C3BE 18 F6                jr   .next
+2200  C3C0 F1           .done:  pop  af
+2201  C3C1 D1                   pop  de
+2202  C3C2 C9                   ret
+2203  C3C3
+2204  C3C3              p2_SENDHEX8:
+2205  C3C3 C5                   push bc
+2206  C3C4 F5                   push af
+2207  C3C5 47                   ld   b,a
+2208  C3C6 0F                   rrca
+2209  C3C7 0F                   rrca
+2210  C3C8 0F                   rrca
+2211  C3C9 0F                   rrca
+2212  C3CA E6 0F                and  0FH
+2213  C3CC C6 30                add  a,'0'
+2214  C3CE FE 3A                cp   '9'+1
+2215  C3D0 38 02                jr   c,.h1
+2216  C3D2 C6 07                add  a,7
+2217  C3D4 CD 7C C3     .h1:    call p2_SENDBYTE
+2218  C3D7 78                   ld   a,b
+2219  C3D8 E6 0F                and  0FH
+2220  C3DA C6 30                add  a,'0'
+2221  C3DC FE 3A                cp   '9'+1
+2222  C3DE 38 02                jr   c,.l1
+2223  C3E0 C6 07                add  a,7
+2224  C3E2 CD 7C C3     .l1:    call p2_SENDBYTE
+2225  C3E5 F1                   pop  af
+2226  C3E6 C1                   pop  bc
+2227  C3E7 C9                   ret
+2228  C3E8
+2229  C3E8              p2_SENDHEX16:
+2230  C3E8 F5                   push af
+2231  C3E9 7C                   ld   a,h
+2232  C3EA CD C3 C3             call p2_SENDHEX8
+2233  C3ED 7D                   ld   a,l
+2234  C3EE CD C3 C3             call p2_SENDHEX8
+2235  C3F1 F1                   pop  af
+2236  C3F2 C9                   ret
+2237  C3F3
+2238  C3F3              p2_SENDCRLF:
+2239  C3F3 D5                   push de
+2240  C3F4 11 FC C3             ld   de,p2_MSG_CRLF
+2241  C3F7 CD B4 C3             call p2_SENDSTR
+2242  C3FA D1                   pop  de
+2243  C3FB C9                   ret
+2244  C3FC
+2245  C3FC              ; --- Retezce (v reloc bloku) ---
+2246  C3FC
+2247  C3FC 0D 0A 00     p2_MSG_CRLF:    DB 13,10,0
+2248  C3FF 45 20 00     p2_MSG_ERR:     DB "E ",0
+2249  C402 65 72 72 6F  p2_MSG_ERRORS:  DB "errors=",0
+2249  C406 72 73 3D 00
+2250  C40A 44 4F 4E 45  p2_MSG_DONE:    DB "DONE errors_total=",0
+2250  C40E 20 65 72 72
+2250  C412 6F 72 73 5F
+2250  C416 74 6F 74 61
+2250  C41A 6C 3D 00
+2251  C41D 57 61 69 74  p2_MSG_HALT:    DB "Waiting for NMI.",13,10,0
+2251  C421 69 6E 67 20
+2251  C425 66 6F 72 20
+2251  C429 4E 4D 49 2E
+2251  C42D 0D 0A 00
+2252  C430 50 31 20 43  p2_MSG_P1:      DB "P1 Checkerboard 0000-BFFF",13,10,0
+2252  C434 68 65 63 6B
+2252  C438 65 72 62 6F
+2252  C43C 61 72 64 20
+2252  C440 30 30 30 30
+2252  C444 2D 42 46 46
+2252  C448 46 0D 0A 00
+2253  C44C 50 32 20 41  p2_MSG_P2:      DB "P2 Adresa 0000-BFFF",13,10,0
+2253  C450 64 72 65 73
+2253  C454 61 20 30 30
+2253  C458 30 30 2D 42
+2253  C45C 46 46 46 0D
+2253  C460 0A 00
+2254  C462 50 33 20 4D  p2_MSG_P3:      DB "P3 March-C 0000-BFFF",13,10,0
+2254  C466 61 72 63 68
+2254  C46A 2D 43 20 30
+2254  C46E 30 30 30 2D
+2254  C472 42 46 46 46
+2254  C476 0D 0A 00
+2255  C479 50 34 20 4D  p2_MSG_P4:      DB "P4 March-B 0000-BFFF",13,10,0
+2255  C47D 61 72 63 68
+2255  C481 2D 42 20 30
+2255  C485 30 30 30 2D
+2255  C489 42 46 46 46
+2255  C48D 0D 0A 00
+2256  C490 50 35 20 4D  p2_MSG_P5:      DB "P5 MovInv 0000-BFFF",13,10,0
+2256  C494 6F 76 49 6E
+2256  C498 76 20 30 30
+2256  C49C 30 30 2D 42
+2256  C4A0 46 46 46 0D
+2256  C4A4 0A 00
+2257  C4A6
+2258  C4A6                  ENDIF   ; SERIAL
+2259  C4A6
+2260  C4A6                      ENT
+2261  0F57              RELOC_END:
+2262  0F57
+2263  0F57              ; ============================================================
+2264  0F57              ; Zpravy (faze 0 a 1) — jen pro SERIAL
+2265  0F57              ; ============================================================
+2266  0F57
+2267  0F57                  IFDEF SERIAL
+2268  0F57 50 30 20 53  MSG_P0:     DB "P0 Stack FBC0-FFFF",13,10,0
+2268  0F5B 74 61 63 6B
+2268  0F5F 20 46 42 43
+2268  0F63 30 2D 46 46
+2268  0F67 46 46 0D 0A
+2268  0F6B 00
+2269  0F6C 4F 4B 0D 0A  MSG_P0_OK:  DB "OK",13,10,0
+2269  0F70 00
+2270  0F71 45 30 20 53  MSG_P0ERR:  DB "E0 STACKBLOCK ",0
+2270  0F75 54 41 43 4B
+2270  0F79 42 4C 4F 43
+2270  0F7D 4B 20 00
+2271  0F80 57 61 69 74  MSG_HALT:   DB "Waiting for NMI.",13,10,0
+2271  0F84 69 6E 67 20
+2271  0F88 66 6F 72 20
+2271  0F8C 4E 4D 49 2E
+2271  0F90 0D 0A 00
+2272  0F93 0D 0A 00     MSG_CRLF:   DB 13,10,0
+2273  0F96 45 20 00     MSG_ERR:    DB "E ",0
+2274  0F99 65 72 72 6F  MSG_ERRORS: DB "errors=",0
+2274  0F9D 72 73 3D 00
+2275  0FA1 50 31 20 43  MSG_P1:     DB "P1 Checkerboard 4000-FFBF",13,10,0
+2275  0FA5 68 65 63 6B
+2275  0FA9 65 72 62 6F
+2275  0FAD 61 72 64 20
+2275  0FB1 34 30 30 30
+2275  0FB5 2D 46 46 42
+2275  0FB9 46 0D 0A 00
+2276  0FBD 50 32 20 41  MSG_P2:     DB "P2 Adresa 4000-FFBF",13,10,0
+2276  0FC1 64 72 65 73
+2276  0FC5 61 20 34 30
+2276  0FC9 30 30 2D 46
+2276  0FCD 46 42 46 0D
+2276  0FD1 0A 00
+2277  0FD3 50 33 20 4D  MSG_P3:     DB "P3 March-C 4000-FFBF",13,10,0
+2277  0FD7 61 72 63 68
+2277  0FDB 2D 43 20 34
+2277  0FDF 30 30 30 2D
+2277  0FE3 46 46 42 46
+2277  0FE7 0D 0A 00
+2278  0FEA 50 34 20 4D  MSG_P4:     DB "P4 March-B 4000-FFBF",13,10,0
+2278  0FEE 61 72 63 68
+2278  0FF2 2D 42 20 34
+2278  0FF6 30 30 30 2D
+2278  0FFA 46 46 42 46
+2278  0FFE 0D 0A 00
+2279  1001 50 35 20 4D  MSG_P5:     DB "P5 MovInv 4000-FFBF",13,10,0
+2279  1005 6F 76 49 6E
+2279  1009 76 20 34 30
+2279  100D 30 30 2D 46
+2279  1011 46 42 46 0D
+2279  1015 0A 00
+2280  1017                  IFDEF RETENTION
+2281  1017 50 36 20 44  MSG_P6_BANNER1: DB "P6 DRAM Retention test with 2^",0
+2281  101B 52 41 4D 20
+2281  101F 52 65 74 65
+2281  1023 6E 74 69 6F
+2281  1027 6E 20 74 65
+2281  102B 73 74 20 77
+2281  102F 69 74 68 20
+2281  1033 32 5E 00
+2282  1036 20 6D 73 0D  MSG_P6_BANNER2: DB " ms",13,10,0
+2282  103A 0A 00
+2283  103C 50 36 20 34  MSG_P6R_HI:    DB "P6 4000-FFFF p",0
+2283  1040 30 30 30 2D
+2283  1044 46 46 46 46
+2283  1048 20 70 00
+2284  104B 50 36 20 30  MSG_P6R_LO:    DB "P6 0000-3FFF p",0
+2284  104F 30 30 30 2D
+2284  1053 33 46 46 46
+2284  1057 20 70 00
+2285  105A 20 53 56 00  MSG_P6_SV:     DB " SV",0
+2286  105E 20 6B 3D 00  MSG_P6_K:      DB " k=",0
+2287  1062 20 62 69 74  MSG_P6_BITS:   DB " bits=",0
+2287  1066 73 3D 00
+2288  1069                  ENDIF
+2289  1069                  ENDIF
+2290  1069
+2291  1069              ; ============================================================
+2292  1069              ; Identifikace ROM — vzdy pritomna (vsechny varianty buildu),
+2293  1069              ; nezavisla na SERIAL. Viditelna primo v hex dumpu obrazu, i bez
+2294  1069              ; spusteni. Se SERIAL ji navic tiskne faze 0 jako uvodni banner.
+2295  1069              ; ============================================================
+2296  1069 4D 65 6D 6F  MSG_BANNER: DB "Memory test v 1.0",13,10,0
+2296  106D 72 79 20 74
+2296  1071 65 73 74 20
+2296  1075 76 20 31 2E
+2296  1079 30 0D 0A 00
+2297  107D
+# file closed: ramtest.asm
