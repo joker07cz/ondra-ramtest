@@ -964,10 +964,8 @@ SENDDEC:
 
 SENDCRLF:
         push de
-        push ix
         ld   de,MSG_CRLF
         call SENDSTR
-        pop  ix
         pop  de
         ret
 
@@ -1073,9 +1071,10 @@ PASS_DONE:
 ; SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
 ; Vzdy akumuluje D XOR E do ERR_BITS.
 ; Se SERIAL: take inkrementuje ERR_TOTAL/ERR_PASS a tiskne radek (max 16/pruchod).
-; Po navratu: HL a DE zachovany.
+; Po navratu: HL, DE i BC zachovany (BC nutne: P5 drzi v C vzor pozadi).
 SEND_ERR_LINE:
     IFDEF SERIAL
+        push bc                     ; C se nici pres ld c,a nize — volajici na nem stavi
         push hl
         push de
         ld   a,d
@@ -1118,18 +1117,22 @@ SEND_ERR_LINE:
         ld   a,e
         call SENDHEX8
         call SENDCRLF
+        pop  bc
         ret
 
 .skip:  pop  de
         pop  hl
+        pop  bc
         ret
     ELSE
+        push bc
         ld   a,d
         xor  e
         ld   c,a
         ld   a,(ERR_BITS)
         or   c
         ld   (ERR_BITS),a
+        pop  bc
         ret
     ENDIF
 
@@ -2110,8 +2113,10 @@ p2_NMI_CODE_END:
 
 ; p2_SEND_ERR_LINE: HL=adresa chyby, D=ocekavana, E=ziskana.
 ; Vzdy akumuluje D XOR E do ERR_BITS. Se SERIAL: tiskne radek.
+; Zachovava HL, DE i BC (BC nutne: p2 testy v nem drzi 16bit citac smycky!).
 p2_SEND_ERR_LINE:
     IFDEF SERIAL
+        push bc                     ; C se nici pres ld c,a nize — volajici na nem stavi
         push hl
         push de
         ld   a,d
@@ -2154,18 +2159,22 @@ p2_SEND_ERR_LINE:
         ld   a,e
         call p2_SENDHEX8
         call p2_SENDCRLF
+        pop  bc
         ret
 
 .skip:  pop  de
         pop  hl
+        pop  bc
         ret
     ELSE
+        push bc
         ld   a,d
         xor  e
         ld   c,a
         ld   a,(ERR_BITS)
         or   c
         ld   (ERR_BITS),a
+        pop  bc
         ret
     ENDIF
 
@@ -2256,7 +2265,7 @@ RELOC_END:
 ; ============================================================
 
     IFDEF SERIAL
-MSG_P0:     DB "P0 Stack FFC0-FFFF",13,10,0
+MSG_P0:     DB "P0 Stack FBC0-FFFF",13,10,0
 MSG_P0_OK:  DB "OK",13,10,0
 MSG_P0ERR:  DB "E0 STACKBLOCK ",0
 MSG_HALT:   DB "Waiting for NMI.",13,10,0
