@@ -2,6 +2,8 @@
 
 Standalone ROM program pro diagnostiku celých 64 kB RAM počítače **Tesla Ondra SPO 186**. Běží čistě z ROM, výsledek indikuje zvukově a LED (bez nutnosti sériového připojení). Sériový výstup je volitelný. Napsán v assembleru Z80 pro assembler **SjASMPlus**.
 
+> **Cílové EPROM:** základní varianta (bez `SERIAL` a `RETENTION`) je cílená na **2716** (2 kB); ostatní tři varianty (se `SERIAL` a/nebo `RETENTION`) na **2764** (8 kB). Podrobnosti a přesné velikosti viz sekce [Build](#build).
+
 ## Základní informace
 
 - **CPU:** Z80 (U880D) @ 2 MHz
