@@ -227,10 +227,10 @@ Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*
 build.bat
 ```
 ```
-build/ramtest.bin                    ; blink-only (P0–P5, bez sériového výstupu) → ~1827 B, vejde se do 2716
-build/ramtest_serial.bin             ; + plný sériový výstup                     → ~3039 B, vyžaduje 2764
-build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2497 B, vyžaduje 2764
-build/ramtest_serial_retention.bin   ; vše dohromady                            → ~4213 B, vyžaduje 2764
+build/ramtest.bin                    ; blink-only (P0–P5, bez sériového výstupu) → ~1831 B, vejde se do 2716
+build/ramtest_serial.bin             ; + plný sériový výstup                     → ~3047 B, vyžaduje 2764
+build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2501 B, vyžaduje 2764
+build/ramtest_serial_retention.bin   ; vše dohromady                            → ~4221 B, vyžaduje 2764
 ```
 
 Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` (kompilační `--define`, uvnitř `src/ramtest.asm`) přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). P6 se do 2716 nevejde — vyžaduje 2764.
