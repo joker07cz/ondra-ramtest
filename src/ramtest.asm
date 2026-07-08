@@ -1574,7 +1574,34 @@ phase2:
         ld   de,RELOC_DST
         ld   bc,RELOC_END - RELOC_SRC
         ldir
-        jp   RELOC_DST
+
+        ; --- Overeni relokovane kopie (bezi jeste z ROM, MP1=0) ---
+        ; Faze 2 pobezi z RAM C000+ (cistokrevne read-only kod+konstanty). Kdyz je
+        ; horni RAM vadna, kopie se lisi od ROM zdroje -> nespoustet fazi 2 z
+        ; porouchane pameti (hrozi zasek na zkorumpovanem opcode nebo zkresleni),
+        ; rovnou blink_diag. Dynamicka data faze 2 (zasobnik + ERR citace @FFC0+)
+        ; jsou mimo tento blok a chrani je uz faze 0 (halt pri chybe).
+        ld   hl,RELOC_SRC
+        ld   de,RELOC_DST
+        ld   bc,RELOC_END - RELOC_SRC
+.vrfy:  ld   a,(de)
+        cp   (hl)
+        jr   nz,.reloc_bad
+        inc  hl
+        inc  de
+        dec  bc
+        ld   a,b
+        or   c
+        jr   nz,.vrfy
+        jp   RELOC_DST              ; kopie bajt-identicka -> spustit fazi 2
+
+.reloc_bad:
+        ld   a,(de)                 ; zkorumpovany bajt kopie
+        xor  (hl)                   ; A = vadne bity zde (copy^src, vzdy != 0)
+        ld   b,a
+        ld   a,(ERR_BITS)
+        or   b                      ; slouc s bitmapou faze 1 (LED zaruceno nenulova)
+        jp   blink_diag
 
 RELOC_SRC:
         DISP RELOC_DST
