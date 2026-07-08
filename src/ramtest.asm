@@ -1570,38 +1570,26 @@ P5_BKGND: DB 000H, 0FFH, 055H, 0AAH
 ; ============================================================
 
 phase2:
+        ; Faze 1 testuje 4000-FFBF — vcetne oblasti C000+, odkud pobezi faze 2,
+        ; i zasobnikoveho bloku FFC0+. Kazdy z 8 cipu nese 1 bit pres celych
+        ; 64 kB, takze JAKAKOLIV chyba horni RAM ohrozuje beh faze 2:
+        ;   - datova vada v kodove oblasti -> zkorumpovany opcode,
+        ;   - adresni alias (napr. A14 zaseknuta) -> zapisy faze 2 do 8000-BFFF
+        ;     se AZ ZA BEHU trefi do C000+/FFC0+ a prepisou kod/zasobnik.
+        ; Staticka kontrola kopie by adresni alias neodhalila (kopie je v okamziku
+        ; overeni spravna). Proto: kdyz faze 1 nasla cokoliv (ERR_BITS != 0),
+        ; fazi 2 z horni RAM vubec nespoustet a rovnou zobrazit vysledek faze 1.
+        ; (Cena: ztrata pokryti 0000-3FFF, ktere testuje jen faze 2 — akceptovano
+        ; vymenou za jistotu, ze se nebezi z porouchane RAM.)
+        ld   a,(ERR_BITS)
+        or   a
+        jp   nz,blink_diag          ; A = ERR_BITS = bitmapa vadnych cipu z faze 1
+
         ld   hl,RELOC_SRC
         ld   de,RELOC_DST
         ld   bc,RELOC_END - RELOC_SRC
         ldir
-
-        ; --- Overeni relokovane kopie (bezi jeste z ROM, MP1=0) ---
-        ; Faze 2 pobezi z RAM C000+ (cistokrevne read-only kod+konstanty). Kdyz je
-        ; horni RAM vadna, kopie se lisi od ROM zdroje -> nespoustet fazi 2 z
-        ; porouchane pameti (hrozi zasek na zkorumpovanem opcode nebo zkresleni),
-        ; rovnou blink_diag. Dynamicka data faze 2 (zasobnik + ERR citace @FFC0+)
-        ; jsou mimo tento blok a chrani je uz faze 0 (halt pri chybe).
-        ld   hl,RELOC_SRC
-        ld   de,RELOC_DST
-        ld   bc,RELOC_END - RELOC_SRC
-.vrfy:  ld   a,(de)
-        cp   (hl)
-        jr   nz,.reloc_bad
-        inc  hl
-        inc  de
-        dec  bc
-        ld   a,b
-        or   c
-        jr   nz,.vrfy
-        jp   RELOC_DST              ; kopie bajt-identicka -> spustit fazi 2
-
-.reloc_bad:
-        ld   a,(de)                 ; zkorumpovany bajt kopie
-        xor  (hl)                   ; A = vadne bity zde (copy^src, vzdy != 0)
-        ld   b,a
-        ld   a,(ERR_BITS)
-        or   b                      ; slouc s bitmapou faze 1 (LED zaruceno nenulova)
-        jp   blink_diag
+        jp   RELOC_DST
 
 RELOC_SRC:
         DISP RELOC_DST

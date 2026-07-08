@@ -25,7 +25,9 @@ Otestuje rozsah `FBC0–FFFF` (1088 B) redukovanou sadou (fyzický checkerboard 
 Otestuje `4000–FFBF` průchody P1–P5. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje. Se SERIAL: chyby hlásí průběžně na sériovou linku.
 
 ### Fáze 2 — dolní RAM
-Zkopíruje testovací kód do horní RAM (`C000H`) a **ještě z ROM ověří kopii bajt po bajtu proti zdroji** — kód se pak vykonává z RAM, takže musí být neporušený. Při neshodě (vadný čip korumpuje relokovaný kód — každý z 8 čipů nese jeden bit přes celých 64 kB) se fáze 2 **nespustí** a jde se rovnou do `blink_diag` s výsledkem fáze 1; jinak by hrozil zásek na zkorumpovaném opcode. Po ověření odpojí ROM (`MP1=1`) a otestuje `0000–BFFF` stejnými průchody. Kód i zásobník zůstávají v horní RAM, mimo testovaný rozsah. (Dynamická data fáze 2 — zásobník a čítače chyb na `FFC0+` — chrání už fáze 0, která při chybě zásobníkového bloku zastaví.)
+Zkopíruje testovací kód do horní RAM (`C000H`), přeskočí tam a odpojí ROM (`MP1=1`). Otestuje `0000–BFFF` stejnými průchody. Kód i zásobník zůstávají v horní RAM, mimo testovaný rozsah.
+
+**Podmínka spuštění:** fáze 2 běží z horní RAM, kterou právě testovala fáze 1 (`4000–FFBF` zahrnuje jak kódovou oblast `C000+`, tak zásobník). Protože každý z 8 čipů nese jeden datový bit přes celých 64 kB, **jakákoli** chyba horní RAM ohrožuje běh fáze 2 — buď staticky (vadná buňka v kódu → zkorumpovaný opcode), nebo dynamicky přes **adresní alias** (např. zaseklá `A14` způsobí, že zápisy fáze 2 do `8000–BFFF` přistanou *za běhu* na `C000+`/`FFC0+` a přepíšou právě vykonávaný kód a zásobník — což statická kontrola kopie odhalit nemůže). Proto: **pokud fáze 1 našla cokoliv (`ERR_BITS ≠ 0`), fáze 2 se vůbec nespustí** a rovnou se zobrazí bitmapa vadných čipů z fáze 1. Cena je ztráta pokrytí `0000–3FFF` (jediný rozsah testovaný pouze fází 2) výměnou za jistotu, že se nikdy neběží z porouchané RAM.
 
 Rozsah `0000–BFFF` je záměrně velký: P2 (adresová jednoznačnost) tak odhalí i aliasování **mezi** dolní a horní RAM — např. adresová linka A14 zaseklá na 1 by způsobila, že `0000–3FFF` i `4000–7FFF` míří na stejné fyzické buňky. S kratším rozsahem by se tato chyba přehlédla.
 
@@ -229,10 +231,10 @@ Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*
 build.bat
 ```
 ```
-build/ramtest.bin                    ; blink-only (P0–P5, bez sériového výstupu) → ~1861 B, vejde se do 2716
-build/ramtest_serial.bin             ; + plný sériový výstup                     → ~3077 B, vyžaduje 2764
-build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2531 B, vyžaduje 2764
-build/ramtest_serial_retention.bin   ; vše dohromady                            → ~4251 B, vyžaduje 2764
+build/ramtest.bin                    ; blink-only (P0–P5, bez sériového výstupu) → ~1838 B, vejde se do 2716
+build/ramtest_serial.bin             ; + plný sériový výstup                     → ~3054 B, vyžaduje 2764
+build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2508 B, vyžaduje 2764
+build/ramtest_serial_retention.bin   ; vše dohromady                            → ~4228 B, vyžaduje 2764
 ```
 
 Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` (kompilační `--define`, uvnitř `src/ramtest.asm`) přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). P6 se do 2716 nevejde — vyžaduje 2764.
