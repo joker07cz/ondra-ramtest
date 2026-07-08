@@ -1,5 +1,8 @@
 # Nástroje (lokální binárky)
 tools/
 
+# Build listingy (velké, plně regenerované při kazdem buildu — jen .bin sledujeme)
+build/*.lst
+
 # Dokumentace Ondry
 ondra_doc/
