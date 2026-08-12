@@ -750,8 +750,10 @@ p6_retention:
         ld   iy,p6_retention        ; dalsi NMI (po vysledcich) = dalsi krok sweepu
         xor  a
         ld   ixl,a                  ; IXL = 0 (akumulator chyb); IXH (=krok k) zustava!
+        ld   sp,0000H               ; re-arm SP (vrchol RAM): zahodi navratovou adresu,
+                                    ;  kterou NMI pushnul — handler konci jp (iy), nikdy
+                                    ;  RETN, takze bez tohoto by SP kazdym NMI klesal o 2
     IFDEF SERIAL
-        ld   sp,0000H               ; zasobnik pro tisk (vrchol RAM)
         ld   de,MSG_P6_BANNER1      ; "P6 DRAM Retention test with 2^"
         call SENDSTR
         ld   a,ixh                  ; k

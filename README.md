@@ -233,7 +233,7 @@ build.bat
 ```
 build/ramtest.bin                    ; blink-only (P0–P5, bez sériového výstupu) → ~1838 B, vejde se do 2716
 build/ramtest_serial.bin             ; + plný sériový výstup                     → ~3054 B, vyžaduje 2764
-build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2508 B, vyžaduje 2764
+build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2511 B, vyžaduje 2764
 build/ramtest_serial_retention.bin   ; vše dohromady                            → ~4228 B, vyžaduje 2764
 ```
 
