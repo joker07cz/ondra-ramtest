@@ -9,17 +9,16 @@ if not exist %OUTDIR% mkdir %OUTDIR%
 
 set FAIL=0
 
-call :build ""                                ramtest
-call :build "--define SERIAL"                  ramtest_serial
-call :build "--define RETENTION"               ramtest_retention
-call :build "--define SERIAL --define RETENTION" ramtest_serial_retention
+rem Vetev nomap: jen 4000-DFFF, bez P6 (RETENTION se na teto vetvi nepreklada)
+call :build ""                                ramtest_nomap
+call :build "--define SERIAL"                  ramtest_nomap_serial
 
 echo.
 if %FAIL%==1 (
     echo Build FAILED
     exit /b 1
 )
-echo Vsechny 4 varianty sestaveny do %OUTDIR%\
+echo Obe varianty nomap sestaveny do %OUTDIR%\
 exit /b 0
 
 :build

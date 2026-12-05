@@ -11,12 +11,11 @@ SJASMPLUS := tools/sjasmplus-1.23.1.win/sjasmplus.exe
 SRC       := src/ramtest.asm
 OUTDIR    := build
 
-VARIANTS := ramtest ramtest_serial ramtest_retention ramtest_serial_retention
+# Vetev nomap: jen 4000-DFFF, bez P6 (RETENTION se na teto vetvi nepreklada)
+VARIANTS := ramtest_nomap ramtest_nomap_serial
 
-DEFINES_ramtest                 :=
-DEFINES_ramtest_serial           := --define SERIAL
-DEFINES_ramtest_retention        := --define RETENTION
-DEFINES_ramtest_serial_retention := --define SERIAL --define RETENTION
+DEFINES_ramtest_nomap        :=
+DEFINES_ramtest_nomap_serial := --define SERIAL
 
 .PHONY: all clean $(VARIANTS)
 

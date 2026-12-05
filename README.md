@@ -2,7 +2,18 @@
 
 Standalone ROM program pro diagnostiku celých 64 kB RAM počítače **Tesla Ondra SPO 186**. Běží čistě z ROM, výsledek indikuje zvukově a LED (bez nutnosti sériového připojení). Sériový výstup je volitelný. Napsán v assembleru Z80 pro assembler **SjASMPlus**.
 
-> **Cílové EPROM:** základní varianta (bez `SERIAL` a `RETENTION`) je cílená na **2716** (2 kB); ostatní tři varianty (se `SERIAL` a/nebo `RETENTION`) na **2764** (8 kB). Podrobnosti a přesné velikosti viz sekce [Build](#build).
+> ## ⚠ Větev `nomap` — test jen 4000–DFFF
+>
+> Tahle větev je speciální varianta pro stroj s **podezřením na nefunkční mapování paměti**. Port `03H` přepíná dvě oblasti: `0000–3FFF` (MP1, ROM/RAM) a `E000–FFFF` (MP0, I/O okno). Pokud mapování nefunguje, nedá se jejich obsahu věřit — spolehlivá je jen RAM **`4000–DFFF`**. Proti `main` se liší takto:
+>
+> - **Fáze 0** testuje `DBC0–DFFF` místo `FBC0–FFFF`; zásobníkový blok a čítače chyb leží na `DFC0–DFFF`, `SP` startuje na `E000H`.
+> - **Fáze 1** testuje `4000–DFBF` místo `4000–FFBF`.
+> - **Fáze 2 (dolní RAM `0000–BFFF`) neexistuje.** Program nikdy nenastaví MP1 ani MP0 — port `03H` zůstává `00H` (ROM dole, I/O okno vypnuté).
+> - **Bez retenčního testu P6.** Build s `--define RETENTION` na této větvi úmyslně skončí chybou.
+> - Varianty: `build/ramtest_nomap.bin` (blink-only, ~1120 B, vejde se do **2716**) a `build/ramtest_nomap_serial.bin` (se sériovým výstupem, ~1931 B, rovněž do **2716**).
+> - Identifikační řetězec na konci ROM: `"Memory test v 1.0 NOMAP 4000-DFFF"`.
+>
+> Zbytek tohoto README popisuje plnou verzi z `main`; popis fází 0/1, algoritmů P1–P5, `blink_diag` a sériového výstupu platí i tady, jen s rozsahy výše.
 
 ## Základní informace
 
@@ -225,17 +236,17 @@ Port `0AH` (bit 0 = zelená, bit 1 = žlutá LED; logika aktivní v 0):
 
 Vyžaduje [SjASMPlus](https://github.com/z00m128/sjasmplus) v `tools/sjasmplus-*/`.
 
-**`build.bat`** (bez parametrů) sestaví **všechny 4 varianty najednou**, každou do vlastního souboru — žádná se nepřepisuje:
+**`build.bat`** (bez parametrů) sestaví na větvi `nomap` **obě varianty**:
 
 ```bat
 build.bat
 ```
 ```
-build/ramtest.bin                    ; blink-only (P0–P5, bez sériového výstupu) → ~1838 B, vejde se do 2716
-build/ramtest_serial.bin             ; + plný sériový výstup                     → ~3054 B, vyžaduje 2764
-build/ramtest_retention.bin          ; + retenční sweep P6 (blink-only)          → ~2511 B, vyžaduje 2764
-build/ramtest_serial_retention.bin   ; vše dohromady                            → ~4228 B, vyžaduje 2764
+build/ramtest_nomap.bin          ; blink-only (P0–P5 jen 4000–DFFF)  → ~1120 B, vejde se do 2716
+build/ramtest_nomap_serial.bin   ; + plný sériový výstup              → ~1931 B, vejde se do 2716
 ```
+
+*(Na `main` se staví 4 varianty: `ramtest`, `ramtest_serial`, `ramtest_retention`, `ramtest_serial_retention`.)*
 
 Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` (kompilační `--define`, uvnitř `src/ramtest.asm`) přidá TX rutiny, textové zprávy a čítač chyb; bez něj zůstane jen zvukově-LED diagnostika `blink_diag`. Přepínač `RETENTION` přidá retenční test [P6](#p6--retenční-test-dram-r-starvation-volitelné-buildbat-retention) (spouštěný ručně přes NMI). P6 se do 2716 nevejde — vyžaduje 2764.
 
@@ -243,7 +254,7 @@ Testy P0–P5 jsou vždy zahrnuty. Přepínač `SERIAL` (kompilační `--define`
 
 ```bat
 make              ; vse (ekvivalent build.bat)
-make ramtest_serial          ; jen jedna varianta
+make ramtest_nomap_serial    ; jen jedna varianta
 make clean        ; smaze build/
 ```
 
