@@ -30,17 +30,13 @@ Test probíhá ve třech fázích, aby nikdy nepoužíval neověřenou RAM:
 ### Fáze 0 — bootstrap bez zásobníku
 Vstup na `0000H` po resetu. Před vlastním testem inicializuje reset vektor obrazové čítače **8253** (D33/D34) řídicími slovy a hodnotami odvozenými z Ondra ROM — synchronizační signály jsou tak přítomny i při VEN=0. Hned po tom zapípá **sweep všech 7 tónů (1–7, ~100 ms každý)** a ~300 ms ticho — akustické potvrzení, že ROM žije, ještě než začne samotný test. Celý kód běží **výhradně v registrech** — žádný `push`, `pop`, `call`, `ret` ani jiný přístup do RAM mimo testovaný blok.
 
-Otestuje rozsah `FBC0–FFFF` (1088 B) redukovanou sadou (fyzický checkerboard `A5⊕A10` + March C−). Testuje se nejen budoucí zásobníkový blok `FFC0–FFFF`, ale i jeho **fyzičtí sousedé** v DRAM matici (`FBC0–FFBF`, hlavně col−1 = −`0x400`) — aby měl checkerboard správný vzor i v okolí bloku a odhalil coupling u jeho okraje. Při chybě: vstup do `blink_diag` (se SERIAL navíc výpis na sériovou linku). Při úspěchu: nastaví zásobník a přejde do fáze 1.
+Otestuje rozsah `DBC0–DFFF` (1088 B) redukovanou sadou (fyzický checkerboard `A5⊕A10` + March C−). Testuje se nejen budoucí zásobníkový blok `DFC0–DFFF`, ale i jeho **fyzičtí sousedé** v DRAM matici (`DBC0–DFBF`, hlavně col−1 = −`0x400`) — aby měl checkerboard správný vzor i v okolí bloku a odhalil coupling u jeho okraje. Při chybě: vstup do `blink_diag` (se SERIAL navíc výpis na sériovou linku). Při úspěchu: nastaví zásobník (`SP=E000H`) a přejde do fáze 1.
 
 ### Fáze 1 — horní RAM
-Otestuje `4000–FFBF` průchody P1–P5. Zásobníkový blok `FFC0–FFFF` se v této fázi nepřepisuje. Se SERIAL: chyby hlásí průběžně na sériovou linku.
+Otestuje `4000–DFBF` průchody P1–P5. Zásobníkový blok `DFC0–DFFF` se v této fázi nepřepisuje. Se SERIAL: chyby hlásí průběžně na sériovou linku.
 
-### Fáze 2 — dolní RAM
-Zkopíruje testovací kód do horní RAM (`C000H`), přeskočí tam a odpojí ROM (`MP1=1`). Otestuje `0000–BFFF` stejnými průchody. Kód i zásobník zůstávají v horní RAM, mimo testovaný rozsah.
-
-**Podmínka spuštění:** fáze 2 běží z horní RAM, kterou právě testovala fáze 1 (`4000–FFBF` zahrnuje jak kódovou oblast `C000+`, tak zásobník). Protože každý z 8 čipů nese jeden datový bit přes celých 64 kB, **jakákoli** chyba horní RAM ohrožuje běh fáze 2 — buď staticky (vadná buňka v kódu → zkorumpovaný opcode), nebo dynamicky přes **adresní alias** (např. zaseklá `A14` způsobí, že zápisy fáze 2 do `8000–BFFF` přistanou *za běhu* na `C000+`/`FFC0+` a přepíšou právě vykonávaný kód a zásobník — což statická kontrola kopie odhalit nemůže). Proto: **pokud fáze 1 našla cokoliv (`ERR_BITS ≠ 0`), fáze 2 se vůbec nespustí** a rovnou se zobrazí bitmapa vadných čipů z fáze 1. Cena je ztráta pokrytí `0000–3FFF` (jediný rozsah testovaný pouze fází 2) výměnou za jistotu, že se nikdy neběží z porouchané RAM.
-
-Rozsah `0000–BFFF` je záměrně velký: P2 (adresová jednoznačnost) tak odhalí i aliasování **mezi** dolní a horní RAM — např. adresová linka A14 zaseklá na 1 by způsobila, že `0000–3FFF` i `4000–7FFF` míří na stejné fyzické buňky. S kratším rozsahem by se tato chyba přehlédla.
+### Fáze 2 — dolní RAM *(na větvi `nomap` není)*
+Na této větvi se fáze 2 **neprovádí**. V plné verzi (`main`) relokuje testovací kód do horní RAM a přepnutím `MP1=1` odpojí ROM, aby mohla otestovat `0000–BFFF`. To ale stojí právě na mapování, kterému tady nevěříme. Dolní RAM `0000–3FFF` (přepínaná MP1) ani oblast nad `DFFF` (kde MP0 otevírá I/O okno) se proto netestují a po fázi 1 se rovnou přechází k závěru.
 
 ### Fáze 3 — závěr
 Vstup do `blink_diag`: bez chyb bliká zelenou LED s vysokým tónem, s chybami vadné bity blikají žlutě s nižším tónem — vše 8× za cyklus, opakuje se donekonečna. Se SERIAL: před vstupem do `blink_diag` vypíše souhrn `DONE errors_total=XXXX` + `Waiting for NMI.`
